@@ -37,10 +37,11 @@ implement the trait and compose alongside the built-ins.
 
 The test suite reads the language-independent cases in
 [contingency-dsl's `conformance/`](https://github.com/OperantKit/contingency-dsl/tree/main/conformance)
-and checks six channels:
+and checks seven channels. A case that does not match fails the tests:
 
 - **shape** — fixtures with `expected` / `pre_expansion` produce the
-  matching JSON shape
+  matching JSON shape (with both, `expected` is the tree after
+  `expand_bindings` and, where needed, `simplify_algebra`)
 - **warning** — fixtures with `warnings` emit each listed code via
   `collect_warnings()`
 - **error** — fixtures with `error` / `expected_error` produce a
@@ -58,14 +59,23 @@ and checks six channels:
 - **t-tau** — fixtures under `representations/t-tau/` convert to the expected
   T-τ parameters or schedule, keep their annotations, and are rejected with
   the expected error
+- **outcome** — fixtures with a list of `errors` or an `expected_error`
+  object are rejected with one of the listed errors (the parser stops at the
+  first error, so the rest of a list is not compared), and fixtures with
+  `expected_phase_count` / `expected_labels` / `expected_sessions_per_phase`
+  expand to those phases
 
-Not read yet:
+The cases this crate does not match, all in the experiment layer (its
+semantic checks, `interleave`, the advance condition of `progressive`, a
+placeholder in `sessions`, staged `shaping`), are named one by one in
+`KNOWN_MISMATCHES` in [`tests/conformance.rs`](tests/conformance.rs). The
+tests also fail when a listed case matches, and when a case is of a form no
+channel reads.
+
+Not read:
 
 - `equivalence/` (programs compared by running them)
-- cases whose expectation is written as a list of `errors`
-  (`operant/errors.json`, `experiment/errors.json`), as
-  `expected_phase_count` / `expected_labels` (`experiment/`), or as an
-  `expected_error` object (`experiment/paper.json`)
+- `resolved` (the tree after limited-hold propagation)
 
 Exercised fixture categories:
 
@@ -150,6 +160,20 @@ use contingency_dsl::lexer::tokenize;
 let tokens = tokenize("FR 10").unwrap();
 ```
 
+### Command line
+
+`contingency-dsl-rs check -` reads one input from standard input and judges
+its syntax. It exits with 0 when the syntax is accepted (an input refused only
+with a `SemanticError` is accepted syntax), with 1 on a `ParseError` or
+`LexError`, and with 2 when nothing was judged:
+
+```bash
+echo 'Conc(VI 30-s, VI 60-s, COD=2-s)' | cargo run --quiet -- check -
+```
+
+Annotation keywords are not checked against a registry here: an annotation
+that no extension declares is accepted.
+
 ## Testing
 
 The conformance tests read a clone of contingency-dsl placed next to this
@@ -163,8 +187,8 @@ cargo test
 ```
 
 The conformance harness at [`tests/conformance.rs`](tests/conformance.rs)
-prints a per-file pass rate. It is a report: a case that does not match
-does not fail the test. Run it with output visible:
+fails on a case that does not match and prints a per-file pass rate. To see
+the report:
 
 ```bash
 cargo test --test conformance -- --nocapture

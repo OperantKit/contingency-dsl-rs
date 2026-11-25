@@ -30,19 +30,22 @@ disjointness 検査)。サードパーティの crate は本 trait を実装し�
 
 ## 適合テスト
 
-テストは、言語に依存しない [contingency-dsl の `conformance/`](https://github.com/OperantKit/contingency-dsl/tree/main/conformance) のケースを読み、6 つの面を調べる:
+テストは、言語に依存しない [contingency-dsl の `conformance/`](https://github.com/OperantKit/contingency-dsl/tree/main/conformance) のケースを読み、7 つの面を調べる。一致しないケースがあればテストは失敗する:
 
-- **shape** — `expected` / `pre_expansion` のあるケースが、対応する JSON の形になる
+- **shape** — `expected` / `pre_expansion` のあるケースが、対応する JSON の形になる (両方あるとき、`expected` は `expand_bindings` と、必要なら `simplify_algebra` を当てた後の木)
 - **warning** — `warnings` のあるケースで、挙げられた各コードが `collect_warnings()` から出る
 - **error** — `error` / `expected_error` のあるケースが、kind と code の一致する `DslError` になるか、そのコードの診断が出る。`@clock`・`@warmup`・`@algorithm`・`@deprivation`・`@n` の値はパーサが受理し、注釈の検査器が報告する。これらのコードは検査器から出る
 - **diagnostics** — 注釈のケースで `expected_diagnostics` のあるものは構文解析が通り、挙げられた各コードを拡張の registry が報告する (この crate でも Python の検査器でも出ない 4 件は [`tests/conformance_annotations.rs`](tests/conformance_annotations.rs) に並べてある)
 - **algebra** — `lhs` / `rhs` / `relation` のあるケースで両辺を簡約し、`equivalent` なら Conc / Alt / Conj の成分の順序を除いて同じ結果になる (`not_equivalent` なら異なる)
 - **t-tau** — `representations/t-tau/` のケースが、対応する T-τ のパラメータかスケジュールに変換され、注釈を保ち、誤りのケースは対応する誤りで拒否される
+- **outcome** — `errors` の一覧か `expected_error` のオブジェクトのあるケースが、挙げられた誤りのどれかで拒否される (パーサは最初の誤りで止まるので、一覧の残りは比べない)。`expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` のあるケースは、そのフェーズに展開される
 
-まだ読んでいない物:
+この crate が一致しないケースは、どれも実験の層の物 (意味の検査、`interleave`、`progressive` の進行条件、`sessions` のプレースホルダー、段階式の `shaping`) で、[`tests/conformance.rs`](tests/conformance.rs) の `KNOWN_MISMATCHES` に 1 件ずつ並べてある。並べたケースが一致するようになったときと、どの面も読まない形のケースがあるときも、テストは失敗する。
+
+読んでいない物:
 
 - `equivalence/` (実行して比べるプログラムの組)
-- 期待値が `errors` の一覧で書かれたケース (`operant/errors.json`・`experiment/errors.json`) と、`expected_phase_count` / `expected_labels` で書かれたケース (`experiment/`)、`expected_error` がオブジェクトのケース (`experiment/paper.json`)
+- `resolved` (limited hold を伝播した後の木)
 
 対応カテゴリ：
 
@@ -115,6 +118,16 @@ use contingency_dsl::lexer::tokenize;
 let tokens = tokenize("FR 10").unwrap();
 ```
 
+### コマンドライン
+
+`contingency-dsl-rs check -` は、標準入力の 1 つの入力の構文を判定する。終了コードは、構文を受理すれば 0 (`SemanticError` だけで拒否される入力は、構文としては受理)、`ParseError` か `LexError` なら 1、判定しなかったときは 2:
+
+```bash
+echo 'Conc(VI 30-s, VI 60-s, COD=2-s)' | cargo run --quiet -- check -
+```
+
+アノテーションのキーワードは登録表と照らさない。どの拡張も宣言していないアノテーションも受理する。
+
 ## テスト
 
 適合テストは、このリポジトリの隣に置いた contingency-dsl の clone を読む:
@@ -126,7 +139,7 @@ cd contingency-dsl-rs
 cargo test
 ```
 
-[`tests/conformance.rs`](tests/conformance.rs) の検証環境 (harness) は、ファイル単位の通過率を出力する。これは報告であり、一致しないケースがあってもテストは失敗しない。出力を表示して走らせるには:
+[`tests/conformance.rs`](tests/conformance.rs) の検証環境 (harness) は、一致しないケースがあれば失敗し、ファイル単位の通過率を出力する。出力を見るには:
 
 ```bash
 cargo test --test conformance -- --nocapture

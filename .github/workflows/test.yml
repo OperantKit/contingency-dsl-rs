@@ -1,0 +1,53 @@
+# Clean-clone CI: run cargo test with the conformance cases of contingency-dsl,
+# cloned next to this crate. A case that does not match fails the run, except
+# the ones named in KNOWN_MISMATCHES (tests/conformance.rs).
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-test:
+    name: cargo test (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable]
+        experimental: [false]
+        include:
+          # The rust-version of Cargo.toml. Optional: a failure here does not
+          # fail the workflow.
+          - toolchain: "1.84"
+            experimental: true
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # tests/conformance*.rs read the cases in ../contingency-dsl/conformance.
+      - name: Check out contingency-dsl next to this crate (conformance cases)
+        run: git clone --depth 1 https://github.com/OperantKit/contingency-dsl "$GITHUB_WORKSPACE/../contingency-dsl"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+
+      - name: cargo test
+        run: cargo test
+
+      - name: Conformance report
+        run: cargo test --test conformance --test conformance_annotations -- --nocapture
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0

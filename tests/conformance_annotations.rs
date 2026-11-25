@@ -179,10 +179,11 @@ fn missing_diagnostics(case: &JsonV, diags: &[String]) -> Vec<String> {
 #[test]
 fn conformance_annotations() {
     let root = conformance_root();
-    if !root.exists() {
-        eprintln!("conformance root missing: {}", root.display());
-        return;
-    }
+    assert!(
+        root.is_dir(),
+        "clone https://github.com/OperantKit/contingency-dsl next to this crate: {} is missing",
+        root.display()
+    );
     let fixtures = collect_fixtures(&root);
     assert!(!fixtures.is_empty(), "no fixtures found");
 
@@ -235,11 +236,11 @@ fn conformance_annotations() {
                         if found {
                             error_ok += 1;
                             ok += 1;
-                        } else if std::env::var("VERBOSE_CONFORMANCE").is_ok() {
-                            eprintln!(
-                                "error-mismatch [{}::{}] expected {:?}, parser produced {:?}",
+                        } else {
+                            mismatches.push(format!(
+                                "[{}::{}] expected SemanticError code {:?}, parser produced {:?}",
                                 filename, id, expected_code, msg
-                            );
+                            ));
                         }
                         // Either way, skip the post-parse validator path.
                         continue;

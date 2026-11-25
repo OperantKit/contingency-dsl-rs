@@ -1,14 +1,21 @@
 //! Conformance harness: run every fixture under
-//! `../contingency-dsl/conformance/**/*.json` and report which cases this
-//! implementation currently matches.
+//! `../contingency-dsl/conformance/**/*.json` and fail when a case does not
+//! match.
 //!
-//! The harness checks five conformance channels. A shape / error / warning
+//! The cases this crate does not match are named in [`KNOWN_MISMATCHES`]. The
+//! test fails on a mismatch that is not in the list, on a listed case that
+//! matches, and on a case that no channel reads. Two kinds of expectation are
+//! outside this harness: `equivalence/` (programs compared by running them)
+//! and `resolved` (the tree after limited-hold propagation).
+//! `expected_diagnostics` is checked in `conformance_annotations.rs`.
+//!
+//! The harness checks six conformance channels. A shape / error / warning
 //! case is identified by its `input`, an algebra case by `lhs` / `rhs`, a
 //! T-τ case by its directory:
 //!
 //! 1. shape match — fixtures with `expected` or `pre_expansion` must parse
 //!    successfully and produce the matching JSON shape under subset
-//!    comparison;
+//!    comparison (with both, `expected` is the tree after the rewrites);
 //! 2. error channel — fixtures with an `error` object (or `expected_error`)
 //!    must produce a DslError whose `kind` and `code` match, or a diagnostic
 //!    with that code (for `annotations/errors.json`, one from the annotation
@@ -21,9 +28,14 @@
 //!    components of Conc / Alt / Conj;
 //! 5. t-tau channel — fixtures under `representations/t-tau/` must convert to
 //!    the expected T-τ parameters or schedule, keep their annotations, or be
-//!    rejected with the expected error.
+//!    rejected with the expected error;
+//! 6. outcome channel — fixtures with a list of `errors` or an
+//!    `expected_error` object must be rejected with one of the listed errors
+//!    (the parser stops at the first error, so the rest of a list is not
+//!    compared), and fixtures with `expected_phase_count` / `expected_labels`
+//!    / `expected_sessions_per_phase` must expand to those phases.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,10 +43,11 @@ use contingency_dsl::annotations::measurement::{
     validate_measurement_annotation, AnnotationScope,
 };
 use contingency_dsl::ast::{
-    AnnotatedSchedule, Annotation, AnnotationValue, Atomic, JsonValue as AstValue, ScheduleExpr,
-    ScheduleType,
+    AnnotatedSchedule, Annotation, AnnotationValue, Atomic, JsonValue as AstValue, Program,
+    ScheduleExpr, ScheduleType,
 };
 use contingency_dsl::enums::{Distribution, Domain};
+use contingency_dsl::experiment::{Criterion, Phase};
 use contingency_dsl::{
     approximate_ttau, expand_bindings, expr_to_json, from_ttau, paper_to_json, parse,
     parse_top_level, phase_sequence_to_json, program_to_json, simplify_algebra, to_ttau, TTauError,
@@ -408,6 +421,104 @@ fn normalized(v: &JsonV) -> JsonV {
     }
 }
 
+/// Cases this crate does not match, as (file, id).
+const KNOWN_MISMATCHES: &[(&str, &str)] = &[
+    // The semantic checks of the experiment layer.
+    ("experiment/errors.json", "error_advance_fixed_sessions_conflict"),
+    ("experiment/errors.json", "error_duplicate_phase_name"),
+    ("experiment/errors.json", "error_duplicate_session_spec"),
+    ("experiment/errors.json", "error_duplicate_stability_spec"),
+    ("experiment/errors.json", "error_forward_phase_ref"),
+    ("experiment/errors.json", "error_progressive_advance_duplicate"),
+    ("experiment/errors.json", "error_progressive_collides_with_phase"),
+    ("experiment/errors.json", "error_progressive_empty_steps"),
+    ("experiment/errors.json", "error_progressive_steps_length_mismatch"),
+    ("experiment/errors.json", "error_progressive_undefined_variable"),
+    ("experiment/errors.json", "error_session_nonpositive_min_zero"),
+    ("experiment/errors.json", "error_session_nonpositive_zero"),
+    ("experiment/errors.json", "error_undefined_criterion_metric"),
+    ("experiment/errors.json", "error_undefined_phase_ref"),
+    ("experiment/paper.json", "paper_error_duplicate_experiment_label"),
+    // `interleave`.
+    ("experiment/errors.json", "error_interleave_clone_collides"),
+    ("experiment/errors.json", "error_interleave_forward_ref"),
+    ("experiment/errors.json", "error_interleave_undefined_ref"),
+    ("experiment/errors.json", "error_progressive_interleave_self"),
+    ("experiment/progressive-training.json", "progressive_interleave_annotation_locality"),
+    ("experiment/progressive-training.json", "progressive_interleave_basic"),
+    ("experiment/progressive-training.json", "progressive_interleave_john_nader_2016"),
+    ("experiment/progressive-training.json", "progressive_interleave_multi"),
+    ("experiment/progressive-training.json", "progressive_interleave_no_trailing"),
+    ("experiment/progressive-training.json", "progressive_interleave_template_no_standalone"),
+    ("experiment/progressive-training.json", "progressive_interleave_with_multivariable"),
+    // The advance condition is skipped, not put in the tree.
+    ("experiment/progressive-training.json", "progressive_advance_all_compound"),
+    ("experiment/progressive-training.json", "progressive_advance_manual"),
+    ("experiment/progressive-training.json", "progressive_advance_single_criterion"),
+    // A placeholder in `sessions`, and the stages of a staged shaping block.
+    ("experiment/progressive-training.json", "progressive_advance_session_placeholder"),
+    ("experiment/shaping.json", "shaping_staged"),
+];
+
+/// Keys of a case that state an expectation and are read by a channel, by
+/// `conformance_annotations.rs` (`expected_diagnostics`), or only describe
+/// the case (`expected_note`, `expected_phase`). Any other `expected*` key
+/// makes the case a mismatch.
+const READ_EXPECTATIONS: &[&str] = &[
+    "expected",
+    "expected_diagnostics",
+    "expected_error",
+    "expected_labels",
+    "expected_note",
+    "expected_phase",
+    "expected_phase_count",
+    "expected_sessions_per_phase",
+    "expected_warning",
+    "expected_warnings",
+];
+
+/// Check the outcome channel. `None` when the case states no such outcome.
+fn outcome_matches(input: &str, obj: &serde_json::Map<String, JsonV>) -> Option<bool> {
+    let errors: Option<Vec<&JsonV>> = match (obj.get("errors"), obj.get("expected_error")) {
+        (Some(JsonV::Array(list)), _) => Some(list.iter().collect()),
+        (_, Some(one @ JsonV::Object(_))) => Some(vec![one]),
+        _ => None,
+    };
+    if let Some(wanted) = errors {
+        return Some(match parse_top_level(input) {
+            Err(e) => wanted.iter().any(|want| {
+                let text = |key: &str| want.get(key).and_then(|v| v.as_str());
+                let kind = text("type").or(text("category")).or(text("severity"));
+                kind == Some(e.kind_str()) && text("code").is_some() && text("code") == e.code()
+            }),
+            Ok(_) => false,
+        });
+    }
+    let count = obj.get("expected_phase_count");
+    let labels = obj.get("expected_labels");
+    let sessions = obj.get("expected_sessions_per_phase");
+    if count.is_none() && labels.is_none() && sessions.is_none() {
+        return None;
+    }
+    let Ok(TopLevel::PhaseSequence(sequence)) = parse_top_level(input) else {
+        return Some(false);
+    };
+    let phases = &sequence.phases;
+    let got_labels: JsonV = phases.iter().map(|p: &Phase| p.label.clone()).collect();
+    let got_sessions: JsonV = phases
+        .iter()
+        .map(|p: &Phase| match &p.criterion {
+            Criterion::FixedSessions(fixed) => Some(fixed.count),
+            _ => None,
+        })
+        .collect();
+    Some(
+        count.map_or(true, |want| want.as_u64() == Some(phases.len() as u64))
+            && labels.map_or(true, |want| *want == got_labels)
+            && sessions.map_or(true, |want| *want == got_sessions),
+    )
+}
+
 /// Passed / total counts of one channel.
 #[derive(Default, Clone, Copy)]
 struct Count {
@@ -436,6 +547,7 @@ struct Stats {
     warning: Count,
     algebra: Count,
     ttau: Count,
+    outcome: Count,
 }
 
 impl Stats {
@@ -445,6 +557,7 @@ impl Stats {
         self.warning.merge(other.warning);
         self.algebra.merge(other.algebra);
         self.ttau.merge(other.ttau);
+        self.outcome.merge(other.outcome);
     }
 
     fn grand(&self) -> Count {
@@ -453,165 +566,184 @@ impl Stats {
         all.merge(self.warning);
         all.merge(self.algebra);
         all.merge(self.ttau);
+        all.merge(self.outcome);
         all
     }
 }
 
-#[test]
-fn conformance_coverage_report() {
-    let root = conformance_root();
-    if !root.exists() {
-        eprintln!("conformance root missing: {}", root.display());
+/// Run one case of the fixture file `rel` and count it in `row`. A case no
+/// channel reads leaves `row` as it was.
+fn read_case(rel: &str, case: &JsonV, row: &mut Stats) {
+    if let Some(file) = rel.strip_prefix("representations/t-tau/") {
+        row.ttau.add(ttau_case_matches(file, case));
         return;
     }
+
+    let JsonV::Object(obj) = case else { return };
+
+    // Algebra channel: a pair of expressions instead of one `input`.
+    if obj.contains_key("lhs") && obj.contains_key("rhs") {
+        let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        row.algebra.add(algebra_case_matches(text("lhs"), text("rhs"), text("relation")));
+        return;
+    }
+
+    let Some(JsonV::String(input)) = obj.get("input") else { return };
+
+    // An expectation no channel reads cannot be counted as a match.
+    let is_unread =
+        |k: &str| k.starts_with("expected") && !READ_EXPECTATIONS.contains(&k);
+    if obj.keys().any(|k| is_unread(k)) {
+        row.outcome.add(false);
+        return;
+    }
+
+    if let Some(matched) = outcome_matches(input, obj) {
+        row.outcome.add(matched);
+        // Fall through — a case may also have an `expected` shape.
+    }
+
+    // Error channel: fixture has an `error` object or `expected_error`.
+    let error_info = normalize_error(obj);
+    let expected_warnings = normalize_warnings(obj);
+
+    if let Some((etype, ecode)) = error_info {
+        let parse_result = parse_top_level(input);
+        let matched = match &parse_result {
+            Err(e) => {
+                let kind_ok = etype.is_empty() || e.kind_str() == etype;
+                let code_ok = ecode
+                    .as_deref()
+                    .map(|want| {
+                        // Generic "PARSE_ERROR" / "SEMANTIC_ERROR" /
+                        // "LEX_ERROR" codes match any error of that
+                        // kind — the fixture is only asserting the
+                        // error channel fired, not a specific code.
+                        match want {
+                            // Generic kind buckets accept any
+                            // error whose kind matches OR any
+                            // semantic error (many "PARSE_ERROR"
+                            // fixtures predate the
+                            // parse/semantic split).
+                            "PARSE_ERROR" => matches!(
+                                e.kind_str(),
+                                "ParseError" | "SemanticError"
+                            ),
+                            "SEMANTIC_ERROR" => e.kind_str() == "SemanticError",
+                            "LEX_ERROR" => e.kind_str() == "LexError",
+                            _ => e.code().map_or(false, |c| c == want),
+                        }
+                    })
+                    .unwrap_or(true);
+                kind_ok && code_ok
+            }
+            Ok(top) => {
+                // Parse succeeded; some codes surface only at the
+                // analyzer pass — check collected diagnostics.
+                let mut diags = collect_diagnostics(top);
+                if rel == "annotations/errors.json" && etype == "SemanticError" {
+                    // Annotation values are checked by the annotation
+                    // validators, not by the parser.
+                    diags.extend(program_annotation_codes(top));
+                }
+                ecode
+                    .as_deref()
+                    .map(|want| diags.iter().any(|d| d == want))
+                    .unwrap_or(false)
+            }
+        };
+        row.error.add(matched);
+        return;
+    }
+
+    if !expected_warnings.is_empty() {
+        let diags = match parse_top_level(input) {
+            Ok(top) => collect_diagnostics(&top),
+            Err(_) => Vec::new(),
+        };
+        let matched = expected_warnings
+            .iter()
+            .all(|code| diags.iter().any(|d| d == code));
+        row.warning.add(matched);
+        // Fall through — some warning fixtures also have an
+        // `expected` shape that should be verified.
+    }
+
+    let pre_expansion = obj.get("pre_expansion");
+    let expected = obj.get("expected");
+    if pre_expansion.is_none() && expected.is_none() {
+        return;
+    }
+    let top = match parse_top_level(input) {
+        Ok(t) => t,
+        Err(_) => {
+            row.shape.add(false);
+            return;
+        }
+    };
+    let got_ast = match &top {
+        TopLevel::Program(p) => program_to_json(p),
+        TopLevel::PhaseSequence(s) => phase_sequence_to_json(s),
+        TopLevel::Paper(p) => paper_to_json(p),
+    };
+    let got = ast_value_to_serde(&got_ast);
+    // With `pre_expansion`, `expected` is the tree after the rewrites of
+    // `expand_bindings` and, for `Repeat` and nested compounds,
+    // `simplify_algebra`.
+    let rewrites_to = |want: &JsonV| match &top {
+        TopLevel::Program(p) => {
+            let is = |p: &Program| json_subset(&ast_value_to_serde(&program_to_json(p)), want);
+            let expanded = expand_bindings(p.clone());
+            is(&expanded) || (pre_expansion.is_some() && is(&simplify_algebra(expanded)))
+        }
+        _ => false,
+    };
+    row.shape.add(
+        pre_expansion.map_or(true, |want| json_subset(&got, want))
+            && expected.map_or(true, |want| json_subset(&got, want) || rewrites_to(want)),
+    );
+}
+
+#[test]
+fn every_conformance_case_matches() {
+    let root = conformance_root();
+    assert!(
+        root.is_dir(),
+        "clone https://github.com/OperantKit/contingency-dsl next to this crate: {} is missing",
+        root.display()
+    );
     let fixtures = collect_fixtures(&root);
+    assert!(!fixtures.is_empty(), "no fixtures under {}", root.display());
+    let mut mismatches: BTreeSet<(String, String)> = BTreeSet::new();
     let mut per_file: BTreeMap<String, Stats> = BTreeMap::new();
 
     for path in &fixtures {
         let data = fs::read_to_string(path).expect("read fixture");
-        let json: JsonV = match serde_json::from_str(&data) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("skip non-JSON: {}: {}", path.display(), e);
-                continue;
-            }
-        };
-        let cases = match &json {
-            JsonV::Array(xs) => xs.clone(),
-            _ => continue,
-        };
         let rel = path
             .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
+        if rel.starts_with("equivalence/") {
+            continue;
+        }
+        let cases: Vec<JsonV> = serde_json::from_str(&data)
+            .unwrap_or_else(|e| panic!("{rel}: not a JSON array of cases: {e}"));
         let mut row = Stats::default();
 
         for case in cases {
-            if let Some(file) = rel.strip_prefix("representations/t-tau/") {
-                let matched = ttau_case_matches(file, &case);
-                if !matched {
-                    let id = case.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    eprintln!("t-tau mismatch: {}: {}", rel, id);
-                }
-                row.ttau.add(matched);
-                continue;
+            let id = case.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let counted = row.grand().total;
+            let passed = row.grand().pass;
+            read_case(&rel, &case, &mut row);
+            let after = row.grand();
+            let comment = case.as_object().map_or(false, |o| o.keys().all(|k| k == "_comment"));
+            let unread = after.total == counted && !comment;
+            if unread || after.total - counted != after.pass - passed {
+                let why = if unread { "no channel reads it" } else { "does not match" };
+                eprintln!("{rel}: {id}: {why}");
+                mismatches.insert((rel.clone(), id));
             }
-
-            let JsonV::Object(obj) = case else { continue };
-
-            // Algebra channel: a pair of expressions instead of one `input`.
-            if obj.contains_key("lhs") && obj.contains_key("rhs") {
-                let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
-                let matched = algebra_case_matches(text("lhs"), text("rhs"), text("relation"));
-                if !matched {
-                    eprintln!("algebra mismatch: {}: {}", rel, text("id"));
-                }
-                row.algebra.add(matched);
-                continue;
-            }
-
-            let Some(JsonV::String(input)) = obj.get("input") else { continue };
-
-            // Error channel: fixture has an `error` object or `expected_error`.
-            let error_info = normalize_error(&obj);
-            let expected_warnings = normalize_warnings(&obj);
-            let want_shape = obj
-                .get("pre_expansion")
-                .or_else(|| obj.get("expected"))
-                .cloned();
-
-            if let Some((etype, ecode)) = error_info {
-                let parse_result = parse_top_level(input);
-                let matched = match &parse_result {
-                    Err(e) => {
-                        let kind_ok = etype.is_empty() || e.kind_str() == etype;
-                        let code_ok = ecode
-                            .as_deref()
-                            .map(|want| {
-                                // Generic "PARSE_ERROR" / "SEMANTIC_ERROR" /
-                                // "LEX_ERROR" codes match any error of that
-                                // kind — the fixture is only asserting the
-                                // error channel fired, not a specific code.
-                                match want {
-                                    // Generic kind buckets accept any
-                                    // error whose kind matches OR any
-                                    // semantic error (many "PARSE_ERROR"
-                                    // fixtures predate the
-                                    // parse/semantic split).
-                                    "PARSE_ERROR" => matches!(
-                                        e.kind_str(),
-                                        "ParseError" | "SemanticError"
-                                    ),
-                                    "SEMANTIC_ERROR" => e.kind_str() == "SemanticError",
-                                    "LEX_ERROR" => e.kind_str() == "LexError",
-                                    _ => e.code().map_or(false, |c| c == want),
-                                }
-                            })
-                            .unwrap_or(true);
-                        kind_ok && code_ok
-                    }
-                    Ok(top) => {
-                        // Parse succeeded; some codes surface only at the
-                        // analyzer pass — check collected diagnostics.
-                        let mut diags = collect_diagnostics(top);
-                        if rel == "annotations/errors.json" && etype == "SemanticError" {
-                            // Annotation values are checked by the annotation
-                            // validators, not by the parser.
-                            diags.extend(program_annotation_codes(top));
-                        }
-                        ecode
-                            .as_deref()
-                            .map(|want| diags.iter().any(|d| d == want))
-                            .unwrap_or(false)
-                    }
-                };
-                row.error.add(matched);
-                continue;
-            }
-
-            if !expected_warnings.is_empty() {
-                let diags = match parse_top_level(input) {
-                    Ok(top) => collect_diagnostics(&top),
-                    Err(_) => Vec::new(),
-                };
-                let matched = expected_warnings
-                    .iter()
-                    .all(|code| diags.iter().any(|d| d == code));
-                row.warning.add(matched);
-                // Fall through — some warning fixtures also have an
-                // `expected` shape that should be verified.
-            }
-
-            let Some(want) = want_shape else {
-                continue;
-            };
-            let top = match parse_top_level(input) {
-                Ok(t) => t,
-                Err(_) => {
-                    row.shape.add(false);
-                    continue;
-                }
-            };
-            let got_ast = match &top {
-                TopLevel::Program(p) => program_to_json(p),
-                TopLevel::PhaseSequence(s) => phase_sequence_to_json(s),
-                TopLevel::Paper(p) => paper_to_json(p),
-            };
-            let got = ast_value_to_serde(&got_ast);
-            let mut matched = json_subset(&got, &want);
-            if !matched {
-                if let (TopLevel::Program(p), Some(expected_val)) =
-                    (&top, obj.get("expected"))
-                {
-                    let expanded = expand_bindings(p.clone());
-                    let got2 = ast_value_to_serde(&program_to_json(&expanded));
-                    if json_subset(&got2, expected_val) {
-                        matched = true;
-                    }
-                }
-            }
-            row.shape.add(matched);
         }
 
         if row.grand().total > 0 {
@@ -631,9 +763,10 @@ fn conformance_coverage_report() {
     eprintln!("warning channel : {}", total(stats.warning));
     eprintln!("algebra channel : {}", total(stats.algebra));
     eprintln!("t-tau channel   : {}", total(stats.ttau));
+    eprintln!("outcome channel : {}", total(stats.outcome));
     eprintln!("grand total     : {}", total(stats.grand()));
     eprintln!();
-    eprintln!("per-file pass rate (shape | error | warning | algebra | t-tau):");
+    eprintln!("per-file pass rate (shape | error | warning | algebra | t-tau | outcome):");
     for (file, row) in &per_file {
         let seg = |c: Count| {
             if c.total == 0 {
@@ -643,15 +776,28 @@ fn conformance_coverage_report() {
             }
         };
         eprintln!(
-            "  {} | {} | {} | {} | {}   {}",
+            "  {} | {} | {} | {} | {} | {}   {}",
             seg(row.shape),
             seg(row.error),
             seg(row.warning),
             seg(row.algebra),
             seg(row.ttau),
+            seg(row.outcome),
             file
         );
     }
+
+    let known: BTreeSet<(String, String)> = KNOWN_MISMATCHES
+        .iter()
+        .map(|(file, id)| (file.to_string(), id.to_string()))
+        .collect();
+    let new: Vec<_> = mismatches.difference(&known).collect();
+    let stale: Vec<_> = known.difference(&mismatches).collect();
+    assert!(
+        new.is_empty() && stale.is_empty(),
+        "cases that do not match: {new:#?}\n\
+         cases in KNOWN_MISMATCHES that match, or are not there: {stale:#?}"
+    );
 }
 
 fn normalize_error(obj: &serde_json::Map<String, JsonV>) -> Option<(String, Option<String>)> {
