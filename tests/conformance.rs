@@ -33,7 +33,8 @@
 //!    `expected_error` object must be rejected with one of the listed errors
 //!    (the parser stops at the first error, so the rest of a list is not
 //!    compared), and fixtures with `expected_phase_count` / `expected_labels`
-//!    / `expected_sessions_per_phase` must expand to those phases.
+//!    / `expected_sessions_per_phase` / `expected_clone_annotations` must
+//!    expand to those phases.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -47,7 +48,7 @@ use contingency_dsl::ast::{
     ScheduleExpr, ScheduleType,
 };
 use contingency_dsl::enums::{Distribution, Domain};
-use contingency_dsl::experiment::{Criterion, Phase};
+use contingency_dsl::experiment::{Criterion, Phase, PhaseSchedule};
 use contingency_dsl::{
     approximate_ttau, expand_bindings, expr_to_json, from_ttau, paper_to_json, parse,
     parse_top_level, phase_sequence_to_json, program_to_json, simplify_algebra, to_ttau, TTauError,
@@ -439,25 +440,10 @@ const KNOWN_MISMATCHES: &[(&str, &str)] = &[
     ("experiment/errors.json", "error_undefined_criterion_metric"),
     ("experiment/errors.json", "error_undefined_phase_ref"),
     ("experiment/paper.json", "paper_error_duplicate_experiment_label"),
-    // `interleave`.
-    ("experiment/errors.json", "error_interleave_clone_collides"),
-    ("experiment/errors.json", "error_interleave_forward_ref"),
-    ("experiment/errors.json", "error_interleave_undefined_ref"),
-    ("experiment/errors.json", "error_progressive_interleave_self"),
-    ("experiment/progressive-training.json", "progressive_interleave_annotation_locality"),
-    ("experiment/progressive-training.json", "progressive_interleave_basic"),
-    ("experiment/progressive-training.json", "progressive_interleave_john_nader_2016"),
-    ("experiment/progressive-training.json", "progressive_interleave_multi"),
-    ("experiment/progressive-training.json", "progressive_interleave_no_trailing"),
-    ("experiment/progressive-training.json", "progressive_interleave_template_no_standalone"),
-    ("experiment/progressive-training.json", "progressive_interleave_with_multivariable"),
     // The advance condition is skipped, not put in the tree.
     ("experiment/progressive-training.json", "progressive_advance_all_compound"),
     ("experiment/progressive-training.json", "progressive_advance_manual"),
     ("experiment/progressive-training.json", "progressive_advance_single_criterion"),
-    // A placeholder in `sessions`, and the stages of a staged shaping block.
-    ("experiment/progressive-training.json", "progressive_advance_session_placeholder"),
-    ("experiment/shaping.json", "shaping_staged"),
 ];
 
 /// Keys of a case that state an expectation and are read by a channel, by
@@ -466,6 +452,7 @@ const KNOWN_MISMATCHES: &[(&str, &str)] = &[
 /// makes the case a mismatch.
 const READ_EXPECTATIONS: &[&str] = &[
     "expected",
+    "expected_clone_annotations",
     "expected_diagnostics",
     "expected_error",
     "expected_labels",
@@ -497,7 +484,8 @@ fn outcome_matches(input: &str, obj: &serde_json::Map<String, JsonV>) -> Option<
     let count = obj.get("expected_phase_count");
     let labels = obj.get("expected_labels");
     let sessions = obj.get("expected_sessions_per_phase");
-    if count.is_none() && labels.is_none() && sessions.is_none() {
+    let clones = obj.get("expected_clone_annotations");
+    if count.is_none() && labels.is_none() && sessions.is_none() && clones.is_none() {
         return None;
     }
     let Ok(TopLevel::PhaseSequence(sequence)) = parse_top_level(input) else {
@@ -515,8 +503,41 @@ fn outcome_matches(input: &str, obj: &serde_json::Map<String, JsonV>) -> Option<
     Some(
         count.map_or(true, |want| want.as_u64() == Some(phases.len() as u64))
             && labels.map_or(true, |want| *want == got_labels)
-            && sessions.map_or(true, |want| *want == got_sessions),
+            && sessions.map_or(true, |want| *want == got_sessions)
+            && clones.map_or(true, |want| clone_annotations_match(phases, want)),
     )
+}
+
+/// `expected_clone_annotations` names, for each clone, all annotations it
+/// carries: the keyword, then `name` for the positional argument and the
+/// keyword arguments.
+fn clone_annotations_match(phases: &[Phase], want: &JsonV) -> bool {
+    let Some(want) = want.as_object() else { return false };
+    want.iter().all(|(label, annotations)| {
+        phases
+            .iter()
+            .find(|p| p.label == *label)
+            .map_or(false, |p| annotations_by_keyword(p) == normalized(annotations))
+    })
+}
+
+fn annotations_by_keyword(phase: &Phase) -> JsonV {
+    let on_schedule = match &phase.schedule {
+        PhaseSchedule::Operant(ScheduleExpr::Annotated(a)) => a.annotations.as_slice(),
+        _ => &[],
+    };
+    let entry = |a: &Annotation| {
+        let annotation = annotation_json(a);
+        let mut arguments = match annotation.get("params") {
+            Some(JsonV::Object(params)) => params.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if let Some(positional) = annotation.get("positional") {
+            arguments.insert("name".into(), positional.clone());
+        }
+        (a.keyword.clone(), JsonV::Object(arguments))
+    };
+    JsonV::Object(phase.annotations.iter().chain(on_schedule).map(entry).collect())
 }
 
 /// Passed / total counts of one channel.

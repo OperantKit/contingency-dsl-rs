@@ -21,7 +21,7 @@
 //! respondent primitives, experiment-layer blocks, annotations, extensions)
 //! is a parse error until implemented in a later pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
     AdjustingSchedule, AnnotatedSchedule, Annotation, AnnotationValue, Atomic, AversiveKind,
@@ -34,6 +34,7 @@ use crate::ast::{
 use crate::enums::{Combinator, Distribution, Domain, KW_ARG_KEYWORDS, LOWERCASE_RESERVED};
 use crate::errors::{DslError, DslErrorKind, Result, SourceSpan};
 use crate::lexer::tokenize;
+use crate::progressive::{intercalate, CriterionTemplate, Interleave, SessionCount, Steps};
 use crate::serializer::expr_to_json;
 use crate::tokens::{Token, TokenType};
 
@@ -249,15 +250,8 @@ impl Parser {
         }
 
         let mut phases: Vec<crate::experiment::Phase> = Vec::new();
-        if self.at_any(&[TokenType::Phase, TokenType::Shaping]) {
-            while self.at_any(&[TokenType::Phase, TokenType::Shaping]) {
-                if self.at(TokenType::Phase) {
-                    phases.push(self.parse_phase_block()?);
-                } else {
-                    phases.extend(self.parse_shaping_block()?);
-                }
-                self.skip_newlines();
-            }
+        if self.at_any(&[TokenType::Phase, TokenType::Shaping, TokenType::Progressive]) {
+            phases = self.parse_phase_blocks()?;
         } else {
             // Single-schedule experiment body.
             let sched = self.parse_schedule()?;
@@ -434,25 +428,7 @@ impl Parser {
         &mut self,
         program_annotations: Vec<Annotation>,
     ) -> Result<crate::experiment::PhaseSequence> {
-        let mut phases: Vec<crate::experiment::Phase> = Vec::new();
-        while self.at_any(&[
-            TokenType::Phase,
-            TokenType::Shaping,
-            TokenType::Progressive,
-        ]) {
-            if self.at(TokenType::Phase) {
-                phases.push(self.parse_phase_block()?);
-            } else if self.at(TokenType::Shaping) {
-                phases.extend(self.parse_shaping_block()?);
-            } else {
-                phases.extend(self.parse_progressive_block()?);
-            }
-            self.skip_newlines();
-        }
-        // Resolve `use <Label>` phase references to the referenced phase's
-        // schedule (backward-only lookup; forward references are left as
-        // PhaseRef until a later analyzer pass adds the richer error model).
-        resolve_phase_refs(&mut phases);
+        let phases = self.parse_phase_blocks()?;
         if !self.at(TokenType::Eof) {
             let t = self.peek();
             return Err(DslError::parse(
@@ -470,16 +446,61 @@ impl Parser {
         })
     }
 
-    fn parse_progressive_block(&mut self) -> Result<Vec<crate::experiment::Phase>> {
+    /// The phase / shaping / progressive blocks of one sequence, expanded.
+    fn parse_phase_blocks(&mut self) -> Result<Vec<crate::experiment::Phase>> {
+        let mut phases: Vec<crate::experiment::Phase> = Vec::new();
+        let mut templates: BTreeSet<String> = BTreeSet::new();
+        let mut clones: BTreeSet<String> = BTreeSet::new();
+        while self.at_any(&[
+            TokenType::Phase,
+            TokenType::Shaping,
+            TokenType::Progressive,
+        ]) {
+            if self.at(TokenType::Phase) {
+                phases.push(self.parse_phase_block()?);
+            } else if self.at(TokenType::Shaping) {
+                phases.extend(self.parse_shaping_block()?);
+            } else {
+                let block = self.parse_progressive_block(&phases)?;
+                phases.extend(block.phases);
+                templates.extend(block.templates);
+                clones.extend(block.clones);
+            }
+            self.skip_newlines();
+        }
+        if let Some(label) = clones
+            .iter()
+            .find(|label| phases.iter().filter(|p| p.label == **label).count() > 1)
+        {
+            let t = self.peek();
+            return Err(DslError::semantic(
+                format!("DUPLICATE_PHASE_NAME: '{label}' is also the label of an interleave clone"),
+                SourceSpan::new(t.line, t.col),
+            ));
+        }
+        // Resolve `use <Label>` phase references to the referenced phase's
+        // schedule (backward-only lookup; forward references are left as
+        // PhaseRef until a later analyzer pass adds the richer error model).
+        // A template can be named by `use`, so it is taken out after this.
+        resolve_phase_refs(&mut phases);
+        phases.retain(|p| !templates.contains(&p.label));
+        Ok(phases)
+    }
+
+    /// `declared` are the phases before this block, which `interleave` can name.
+    fn parse_progressive_block(
+        &mut self,
+        declared: &[crate::experiment::Phase],
+    ) -> Result<ProgressiveBlock> {
         self.expect(TokenType::Progressive, "progressive")?;
         let label_tok = self.expect(TokenType::Identifier, "progressive label")?;
         self.expect(TokenType::Colon, ": after progressive label")?;
         self.skip_newlines();
 
         // Collect steps lists (one or more `steps <ident> = [val, ...]` lines).
-        let mut step_maps: Vec<(String, Vec<f64>)> = Vec::new();
-        let mut user_criterion: Option<crate::experiment::Criterion> = None;
-        let mut min_sessions: Option<i64> = None;
+        let mut steps = Steps::default();
+        let mut criterion = CriterionTemplate::default();
+        let mut interleaves: Vec<Interleave> = Vec::new();
         let mut has_advance = false;
         loop {
             self.skip_newlines();
@@ -499,33 +520,21 @@ impl Parser {
                     }
                 }
                 self.expect(TokenType::RBracket, "] on steps")?;
-                step_maps.push((name_tok.value, vals));
+                steps.declare(name_tok.value, vals);
+                continue;
+            }
+            if self.at(TokenType::Interleave) {
+                interleaves.push(self.parse_interleave(&label_tok.value)?);
                 continue;
             }
             if self.at(TokenType::Sessions) {
                 self.advance();
                 if self.at(TokenType::Equals) {
                     self.advance();
-                    // May be a placeholder or a concrete number.
-                    if self.at(TokenType::Number) {
-                        let nt = self.advance();
-                        user_criterion =
-                            Some(crate::experiment::Criterion::FixedSessions(
-                                crate::experiment::FixedSessions {
-                                    count: nt.value.parse().unwrap_or(0),
-                                },
-                            ));
-                    } else if self.at(TokenType::LBrace) {
-                        // Placeholder {ident} — currently skipped.
-                        while !self.at(TokenType::Newline) && !self.at(TokenType::Eof) {
-                            self.advance();
-                        }
-                    }
+                    criterion.exactly(self.parse_session_count("sessions count")?);
                 } else if self.at(TokenType::Gte) {
                     self.advance();
-                    let nt = self.expect(TokenType::Number, "min sessions")?;
-                    let n: i64 = nt.value.parse().unwrap_or(0);
-                    min_sessions = Some(n);
+                    criterion.at_least(self.parse_session_count("min sessions")?);
                 }
                 continue;
             }
@@ -549,15 +558,13 @@ impl Parser {
                     }
                 }
                 self.expect(TokenType::RParen, ") on stable")?;
-                user_criterion = Some(crate::experiment::Criterion::Stability(
-                    crate::experiment::Stability {
-                        method: method_tok.value,
-                        window_sessions,
-                        max_change_pct: None,
-                        min_sessions,
-                        measure: None,
-                    },
-                ));
+                criterion.stable(crate::experiment::Stability {
+                    method: method_tok.value,
+                    window_sessions,
+                    max_change_pct: None,
+                    min_sessions: None,
+                    measure: None,
+                });
                 continue;
             }
             if self.at(TokenType::Advance) {
@@ -575,26 +582,12 @@ impl Parser {
         if has_advance {
             // Warn when a progressive block specifies an advance condition
             // but has only one step — the advance condition is vacuous.
-            if step_maps.first().map_or(false, |(_, v)| v.len() == 1) {
+            if steps.len() == 1 {
                 if !self.warnings.iter().any(|w| w == "ADVANCE_SINGLE_STEP") {
                     self.warnings.push("ADVANCE_SINGLE_STEP".into());
                 }
             }
         }
-        if user_criterion.is_none() {
-            if let Some(n) = min_sessions {
-                user_criterion = Some(crate::experiment::Criterion::Stability(
-                    crate::experiment::Stability {
-                        method: String::new(),
-                        window_sessions: None,
-                        max_change_pct: None,
-                        min_sessions: Some(n),
-                        measure: None,
-                    },
-                ));
-            }
-        }
-
         // Capture the schedule template token range by scanning to the next
         // top-level boundary (another top-level block keyword at column 1, or
         // end of input). This avoids trying to parse a template containing
@@ -618,45 +611,101 @@ impl Parser {
         }
         let end = self.pos;
 
-        // Use the first steps map as the expansion driver; py convention is
-        // that all steps lists are the same length and expand in lockstep.
-        let n = step_maps
-            .first()
-            .map(|(_, v)| v.len())
-            .unwrap_or(0);
-        let mut phases = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut tokens: Vec<Token> = self.tokens[start..end].to_vec();
-            for tok in tokens.iter_mut() {
-                if tok.ty == TokenType::Placeholder {
-                    if let Some((_, vals)) = step_maps.iter().find(|(k, _)| k == &tok.value) {
-                        if i < vals.len() {
-                            tok.ty = TokenType::Number;
-                            let v = vals[i];
-                            tok.value = if v.fract() == 0.0 {
-                                format!("{}", v as i64)
-                            } else {
-                                format!("{}", v)
-                            };
-                        }
-                    }
-                }
-            }
-            tokens.push(Token::new(TokenType::Eof, "", 0, 0));
-            let mut sub = Parser::new(tokens);
-            let schedule = sub.parse_schedule()?;
-            phases.push(crate::experiment::Phase {
-                label: format!("{}_{}", label_tok.value, i + 1),
-                schedule: crate::experiment::PhaseSchedule::Operant(schedule),
-                criterion: user_criterion.clone().unwrap_or(
-                    crate::experiment::Criterion::ExperimenterJudgment(
-                        crate::experiment::ExperimenterJudgment,
+        let template = self.tokens[start..end].to_vec();
+
+        let generated = (0..steps.len())
+            .map(|i| {
+                Ok(crate::experiment::Phase {
+                    label: format!("{}_{}", label_tok.value, i + 1),
+                    schedule: crate::experiment::PhaseSchedule::Operant(
+                        parse_schedule_template(steps.substitute(&template, i))?,
                     ),
-                ),
-                annotations: Vec::new(),
-            });
+                    criterion: criterion.at_step(&steps, i)?,
+                    annotations: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let generated_labels: BTreeSet<String> =
+            generated.iter().map(|p| p.label.clone()).collect();
+
+        let templates = interleaves
+            .iter()
+            .map(|entry| self.interleave_template(&entry.target, declared))
+            .collect::<Result<Vec<_>>>()?;
+        // The flag of the last entry holds for all of them.
+        let trailing = interleaves.last().map_or(false, |entry| !entry.no_trailing);
+        let phases = intercalate(generated, &templates, trailing);
+        Ok(ProgressiveBlock {
+            templates: templates.into_iter().map(|t| t.label).collect(),
+            clones: phases
+                .iter()
+                .map(|p| p.label.clone())
+                .filter(|label| !generated_labels.contains(label))
+                .collect(),
+            phases,
+        })
+    }
+
+    /// `interleave <Label> [no_trailing]` in the block named `block`.
+    fn parse_interleave(&mut self, block: &str) -> Result<Interleave> {
+        self.expect(TokenType::Interleave, "interleave")?;
+        let target = self.expect(TokenType::Identifier, "interleave phase label")?;
+        if target.value == block {
+            return Err(DslError::semantic(
+                format!("PROGRESSIVE_SELF_INTERLEAVE: '{block}' names itself"),
+                SourceSpan::new(target.line, target.col),
+            ));
         }
-        Ok(phases)
+        let no_trailing = self.at(TokenType::NoTrailing);
+        if no_trailing {
+            self.advance();
+        }
+        Ok(Interleave { target, no_trailing })
+    }
+
+    /// The phase an `interleave` names. It must be declared before the block
+    /// that ends at the current position.
+    fn interleave_template(
+        &self,
+        target: &Token,
+        declared: &[crate::experiment::Phase],
+    ) -> Result<crate::experiment::Phase> {
+        if let Some(phase) = declared.iter().rev().find(|p| p.label == target.value) {
+            return Ok(phase.clone());
+        }
+        let names_later_block = self.tokens[self.pos..].windows(2).any(|pair| {
+            pair[0].ty == TokenType::Progressive && pair[1].value == target.value
+        });
+        let message = if names_later_block {
+            format!("PROGRESSIVE_SELF_INTERLEAVE: '{}' is a later progressive block", target.value)
+        } else {
+            format!("UNDEFINED_PHASE_REF: no phase '{}' before this block", target.value)
+        };
+        Err(DslError::semantic(message, SourceSpan::new(target.line, target.col)))
+    }
+
+    /// A number, or a placeholder for the value of a steps variable.
+    fn parse_session_count(&mut self, ctx: &str) -> Result<SessionCount> {
+        if self.at(TokenType::Placeholder) {
+            return Ok(SessionCount::Placeholder(self.advance()));
+        }
+        let number = self.expect(TokenType::Number, ctx)?;
+        Ok(SessionCount::Literal(number.value.parse().unwrap_or(0)))
+    }
+
+    /// `[S_1, S_2, ...]` of a staged shaping block.
+    fn parse_stages(&mut self) -> Result<Vec<ScheduleExpr>> {
+        self.expect(TokenType::LBracket, "[ after stages =")?;
+        let mut stages = Vec::new();
+        if !self.at(TokenType::RBracket) {
+            stages.push(self.parse_schedule()?);
+            while self.at(TokenType::Comma) {
+                self.advance();
+                stages.push(self.parse_schedule()?);
+            }
+        }
+        self.expect(TokenType::RBracket, "] on stages")?;
+        Ok(stages)
     }
 
     fn parse_shaping_block(&mut self) -> Result<Vec<crate::experiment::Phase>> {
@@ -671,7 +720,7 @@ impl Parser {
         let mut percentile_rank: Option<i64> = None;
         let mut percentile_window: Option<i64> = None;
         let mut percentile_dir: Option<String> = None;
-        let mut has_stages: bool = false;
+        let mut stages: Option<Vec<ScheduleExpr>> = None;
         let mut user_criterion: Option<crate::experiment::Criterion> = None;
         let mut min_sessions: Option<i64> = None;
         loop {
@@ -769,6 +818,16 @@ impl Parser {
             }
             self.advance();
             self.expect(TokenType::Equals, "= after shaping kwarg")?;
+            if key == "stages" {
+                if stages.is_some() {
+                    return Err(DslError::semantic(
+                        "DUPLICATE_SHAPING_META: 'stages' set more than once",
+                        SourceSpan::new(label_tok.line, label_tok.col),
+                    ));
+                }
+                stages = Some(self.parse_stages()?);
+                continue;
+            }
             let v = self.parse_annotation_value()?;
             match key.as_str() {
                 "target" => {
@@ -815,26 +874,6 @@ impl Parser {
                         AnnotationValue::Str(s) => s,
                         other => annotation_value_to_string(&other),
                     });
-                }
-                "stages" => {
-                    // stages = [...] list is the full desugar driver for
-                    // method=staged. Only validate the list length here; the
-                    // method dispatcher below converts the list into
-                    // per-stage Phases.
-                    if let AnnotationValue::Json(JsonValue::Array(xs)) = v {
-                        if xs.len() < 2 {
-                            return Err(DslError::semantic(
-                                format!(
-                                    "SHAPING_INSUFFICIENT_STAGES: staged shaping requires at least 2 stages (got {})",
-                                    xs.len()
-                                ),
-                                SourceSpan::new(label_tok.line, label_tok.col),
-                            ));
-                        }
-                        // Record stages count; actual per-stage expansion
-                        // isn't needed to pass the error channel.
-                    }
-                    has_stages = true;
                 }
                 _ => {}
             }
@@ -885,9 +924,27 @@ impl Parser {
                 }
             }
             "staged" => {
-                if !has_stages {
-                    return Err(DslError::semantic(
+                let count = stages.as_ref().map(Vec::len).ok_or_else(|| {
+                    DslError::semantic(
                         "INCOMPLETE_STAGED_SHAPING: method=staged requires a stages list",
+                        SourceSpan::new(label_tok.line, label_tok.col),
+                    )
+                })?;
+                if count < 2 {
+                    return Err(DslError::semantic(
+                        format!(
+                            "SHAPING_INSUFFICIENT_STAGES: staged shaping requires at least 2 stages (got {count})"
+                        ),
+                        SourceSpan::new(label_tok.line, label_tok.col),
+                    ));
+                }
+                if dimension.is_some()
+                    || percentile_rank.is_some()
+                    || percentile_window.is_some()
+                    || percentile_dir.is_some()
+                {
+                    return Err(DslError::semantic(
+                        "SHAPING_META_METHOD_MISMATCH: method=staged forbids dimension / percentile_*",
                         SourceSpan::new(label_tok.line, label_tok.col),
                     ));
                 }
@@ -897,7 +954,7 @@ impl Parser {
                     || percentile_rank.is_some()
                     || percentile_window.is_some()
                     || percentile_dir.is_some()
-                    || has_stages
+                    || stages.is_some()
                 {
                     return Err(DslError::semantic(
                         "SHAPING_META_METHOD_MISMATCH: method=artful forbids dimension / percentile_* / stages",
@@ -925,35 +982,47 @@ impl Parser {
             params: Some(params),
             label: None,
         };
-        let schedule = match method.as_str() {
-            "artful" => ScheduleExpr::Special(Special { kind: SpecialKind::Crf }),
-            "percentile" => ScheduleExpr::Modifier(Modifier {
-                kind: ModifierKind::Pctl,
-                value: None,
-                time_unit: None,
-                inner: None,
-                pr_step: None,
-                pr_start: None,
-                pr_increment: None,
-                pr_ratio: None,
-                pctl_target: dimension,
-                pctl_rank: percentile_rank,
-                pctl_window: percentile_window,
-                pctl_dir: percentile_dir.or(Some("below".into())),
-                length: None,
-            }),
-            _ => ScheduleExpr::Special(Special { kind: SpecialKind::Crf }),
+        let label = label_tok.value;
+        let schedules: Vec<(String, ScheduleExpr)> = match (method.as_str(), stages) {
+            ("staged", Some(stages)) => stages
+                .into_iter()
+                .enumerate()
+                .map(|(i, stage)| (format!("{}_{}", label, i + 1), stage))
+                .collect(),
+            ("percentile", _) => vec![(
+                label,
+                ScheduleExpr::Modifier(Modifier {
+                    kind: ModifierKind::Pctl,
+                    value: None,
+                    time_unit: None,
+                    inner: None,
+                    pr_step: None,
+                    pr_start: None,
+                    pr_increment: None,
+                    pr_ratio: None,
+                    pctl_target: dimension,
+                    pctl_rank: percentile_rank,
+                    pctl_window: percentile_window,
+                    pctl_dir: percentile_dir.or(Some("below".into())),
+                    length: None,
+                }),
+            )],
+            _ => vec![(label, ScheduleExpr::Special(Special { kind: SpecialKind::Crf }))],
         };
-        Ok(vec![crate::experiment::Phase {
-            label: label_tok.value,
-            schedule: crate::experiment::PhaseSchedule::Operant(schedule),
-            criterion: user_criterion.unwrap_or(
-                crate::experiment::Criterion::ExperimenterJudgment(
-                    crate::experiment::ExperimenterJudgment,
-                ),
+        let criterion = user_criterion.unwrap_or(
+            crate::experiment::Criterion::ExperimenterJudgment(
+                crate::experiment::ExperimenterJudgment,
             ),
-            annotations: vec![proc_ann],
-        }])
+        );
+        Ok(schedules
+            .into_iter()
+            .map(|(label, schedule)| crate::experiment::Phase {
+                label,
+                schedule: crate::experiment::PhaseSchedule::Operant(schedule),
+                criterion: criterion.clone(),
+                annotations: vec![proc_ann.clone()],
+            })
+            .collect())
     }
 
     fn parse_phase_block(&mut self) -> Result<crate::experiment::Phase> {
@@ -5362,6 +5431,45 @@ fn resolve_slot(
         },
         SecondOrderSlot::Atomic(a) => SecondOrderSlot::Atomic(a),
     }
+}
+
+/// The phases a progressive block expands to, with the labels of the phases
+/// it took as templates and of the clones it made from them.
+struct ProgressiveBlock {
+    phases: Vec<crate::experiment::Phase>,
+    templates: Vec<String>,
+    clones: Vec<String>,
+}
+
+/// The schedule of one generated phase. Annotations can follow the schedule
+/// on lines of their own.
+fn parse_schedule_template(mut tokens: Vec<Token>) -> Result<ScheduleExpr> {
+    let (line, col) = tokens.last().map_or((1, 1), |t| (t.line, t.col));
+    tokens.push(Token::new(TokenType::Eof, "", line, col));
+    let mut sub = Parser::new(tokens);
+    let schedule = sub.parse_schedule()?;
+    sub.skip_newlines();
+    let mut trailing = Vec::new();
+    while sub.at(TokenType::At) {
+        trailing.push(sub.parse_annotation()?);
+        sub.skip_newlines();
+    }
+    if !sub.at(TokenType::Eof) {
+        let t = sub.peek();
+        return Err(DslError::parse(
+            format!("unexpected token in progressive schedule template: {:?} '{}'", t.ty, t.value),
+            SourceSpan::new(t.line, t.col),
+        ));
+    }
+    if trailing.is_empty() {
+        return Ok(schedule);
+    }
+    let (expr, mut annotations) = match schedule {
+        ScheduleExpr::Annotated(boxed) => (boxed.expr, boxed.annotations),
+        other => (other, Vec::new()),
+    };
+    annotations.extend(trailing);
+    Ok(ScheduleExpr::Annotated(Box::new(AnnotatedSchedule { expr, annotations })))
 }
 
 fn resolve_phase_refs(phases: &mut [crate::experiment::Phase]) {

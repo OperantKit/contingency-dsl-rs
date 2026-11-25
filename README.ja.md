@@ -38,9 +38,9 @@ disjointness 検査)。サードパーティの crate は本 trait を実装し�
 - **diagnostics** — 注釈のケースで `expected_diagnostics` のあるものは構文解析が通り、挙げられた各コードを拡張の registry が報告する (この crate でも Python の検査器でも出ない 4 件は [`tests/conformance_annotations.rs`](tests/conformance_annotations.rs) に並べてある)
 - **algebra** — `lhs` / `rhs` / `relation` のあるケースで両辺を簡約し、`equivalent` なら Conc / Alt / Conj の成分の順序を除いて同じ結果になる (`not_equivalent` なら異なる)
 - **t-tau** — `representations/t-tau/` のケースが、対応する T-τ のパラメータかスケジュールに変換され、注釈を保ち、誤りのケースは対応する誤りで拒否される
-- **outcome** — `errors` の一覧か `expected_error` のオブジェクトのあるケースが、挙げられた誤りのどれかで拒否される (パーサは最初の誤りで止まるので、一覧の残りは比べない)。`expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` のあるケースは、そのフェーズに展開される
+- **outcome** — `errors` の一覧か `expected_error` のオブジェクトのあるケースが、挙げられた誤りのどれかで拒否される (パーサは最初の誤りで止まるので、一覧の残りは比べない)。`expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` / `expected_clone_annotations` のあるケースは、そのフェーズに展開される
 
-この crate が一致しないケースは、どれも実験の層の物 (意味の検査、`interleave`、`progressive` の進行条件、`sessions` のプレースホルダー、段階式の `shaping`) で、[`tests/conformance.rs`](tests/conformance.rs) の `KNOWN_MISMATCHES` に 1 件ずつ並べてある。並べたケースが一致するようになったときと、どの面も読まない形のケースがあるときも、テストは失敗する。
+この crate が一致しないケースは、どれも実験の層の物 (意味の検査、`progressive` の進行条件) で、[`tests/conformance.rs`](tests/conformance.rs) の `KNOWN_MISMATCHES` に 1 件ずつ並べてある。並べたケースが一致するようになったときと、どの面も読まない形のケースがあるときも、テストは失敗する。
 
 読んでいない物:
 
@@ -67,10 +67,14 @@ disjointness 検査)。サードパーティの crate は本 trait を実装し�
   `trial_mix`／declaration-mode MTS 上の `training`・`testing` は
   schedule-scope にルーティング
 - **Experiment** — `phase <Label>:` ブロック (FixedSessions、Stability、
-  ExperimenterJudgment)、`shaping <Label>:` ブロック (artful / percentile、
-  stable()、sessions 基準対応)、`progressive <Label>:` ブロック
+  ExperimenterJudgment)、`shaping <Label>:` ブロック (artful / percentile /
+  staged (段階ごとに 1 フェーズへ展開)、stable()、sessions 基準対応)、`progressive <Label>:` ブロック
   (`steps v = [...]` テンプレート展開で N 個の `<Label>_1`..`<Label>_N`
-  フェーズを生成)、`experiment <Label>:` paper ブロック (単一スケジュール／
+  フェーズを生成。段階ごとの `sessions = {v}` と、各フェーズの後に前の
+  フェーズの写しを入れる `interleave <Label> [no_trailing]` に対応。
+  `interleave` が複数あるときの `no_trailing` は、言語仕様の定義のとおり
+  最後の行の指定が全体に効く。contingency-dsl-py は行ごとに効かせる)、
+  `experiment <Label>:` paper ブロック (単一スケジュール／
   phase-sequence body、experiment 単位の注釈オーバーライド対応)、
   `use <Label>` フェーズ参照の解決、digit-form label
 - **Composed** — autoshape、omission、two-process-theory、

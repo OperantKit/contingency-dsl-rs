@@ -62,13 +62,12 @@ and checks seven channels. A case that does not match fails the tests:
 - **outcome** — fixtures with a list of `errors` or an `expected_error`
   object are rejected with one of the listed errors (the parser stops at the
   first error, so the rest of a list is not compared), and fixtures with
-  `expected_phase_count` / `expected_labels` / `expected_sessions_per_phase`
-  expand to those phases
+  `expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` /
+  `expected_clone_annotations` expand to those phases
 
 The cases this crate does not match, all in the experiment layer (its
-semantic checks, `interleave`, the advance condition of `progressive`, a
-placeholder in `sessions`, staged `shaping`), are named one by one in
-`KNOWN_MISMATCHES` in [`tests/conformance.rs`](tests/conformance.rs). The
+semantic checks and the advance condition of `progressive`), are named one by
+one in `KNOWN_MISMATCHES` in [`tests/conformance.rs`](tests/conformance.rs). The
 tests also fail when a listed case matches, and when a case is of a form no
 channel reads.
 
@@ -103,9 +102,15 @@ Exercised fixture categories:
 - **Experiment** — `phase <Label>:` blocks with FixedSessions,
   Stability (visual / cv / rate / iri / latency methods), and
   ExperimenterJudgment criteria; `shaping <Label>:` blocks with
-  artful / percentile methods, stable() and sessions criteria;
+  artful / percentile / staged methods (staged expands into one phase per
+  stage), stable() and sessions criteria;
   `progressive <Label>:` blocks with `steps v = [...]` template
-  expansion into N labelled phases (`<Label>_1`..`<Label>_N`);
+  expansion into N labelled phases (`<Label>_1`..`<Label>_N`), per-step
+  session counts (`sessions = {v}`), and `interleave <Label>
+  [no_trailing]`, which puts a clone of an earlier phase after each of
+  them (with several `interleave` lines, `no_trailing` on the last one
+  holds for all, as the language specification defines;
+  contingency-dsl-py applies it line by line);
   `experiment <Label>:` paper blocks (single-schedule or phase-
   sequence body, with per-experiment annotation overrides); `use
   <Label>` phase-reference resolution; digit-form phase and experiment
