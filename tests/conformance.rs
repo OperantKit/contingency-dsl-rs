@@ -33,8 +33,8 @@
 //!    `expected_error` object must be rejected with one of the listed errors
 //!    (the parser stops at the first error, so the rest of a list is not
 //!    compared), and fixtures with `expected_phase_count` / `expected_labels`
-//!    / `expected_sessions_per_phase` / `expected_clone_annotations` must
-//!    expand to those phases.
+//!    / `expected_sessions_per_phase` / `expected_clone_annotations` /
+//!    `expected_advance` must expand to those phases.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -48,7 +48,9 @@ use contingency_dsl::ast::{
     ScheduleExpr, ScheduleType,
 };
 use contingency_dsl::enums::{Distribution, Domain};
-use contingency_dsl::experiment::{Criterion, Phase, PhaseSchedule};
+use contingency_dsl::experiment::{
+    AdvanceCondition, AdvanceCriterion, Criterion, Phase, PhaseSchedule,
+};
 use contingency_dsl::{
     approximate_ttau, expand_bindings, expr_to_json, from_ttau, paper_to_json, parse,
     parse_top_level, phase_sequence_to_json, program_to_json, simplify_algebra, to_ttau, TTauError,
@@ -423,28 +425,7 @@ fn normalized(v: &JsonV) -> JsonV {
 }
 
 /// Cases this crate does not match, as (file, id).
-const KNOWN_MISMATCHES: &[(&str, &str)] = &[
-    // The semantic checks of the experiment layer.
-    ("experiment/errors.json", "error_advance_fixed_sessions_conflict"),
-    ("experiment/errors.json", "error_duplicate_phase_name"),
-    ("experiment/errors.json", "error_duplicate_session_spec"),
-    ("experiment/errors.json", "error_duplicate_stability_spec"),
-    ("experiment/errors.json", "error_forward_phase_ref"),
-    ("experiment/errors.json", "error_progressive_advance_duplicate"),
-    ("experiment/errors.json", "error_progressive_collides_with_phase"),
-    ("experiment/errors.json", "error_progressive_empty_steps"),
-    ("experiment/errors.json", "error_progressive_steps_length_mismatch"),
-    ("experiment/errors.json", "error_progressive_undefined_variable"),
-    ("experiment/errors.json", "error_session_nonpositive_min_zero"),
-    ("experiment/errors.json", "error_session_nonpositive_zero"),
-    ("experiment/errors.json", "error_undefined_criterion_metric"),
-    ("experiment/errors.json", "error_undefined_phase_ref"),
-    ("experiment/paper.json", "paper_error_duplicate_experiment_label"),
-    // The advance condition is skipped, not put in the tree.
-    ("experiment/progressive-training.json", "progressive_advance_all_compound"),
-    ("experiment/progressive-training.json", "progressive_advance_manual"),
-    ("experiment/progressive-training.json", "progressive_advance_single_criterion"),
-];
+const KNOWN_MISMATCHES: &[(&str, &str)] = &[];
 
 /// Keys of a case that state an expectation and are read by a channel, by
 /// `conformance_annotations.rs` (`expected_diagnostics`), or only describe
@@ -452,6 +433,7 @@ const KNOWN_MISMATCHES: &[(&str, &str)] = &[
 /// makes the case a mismatch.
 const READ_EXPECTATIONS: &[&str] = &[
     "expected",
+    "expected_advance",
     "expected_clone_annotations",
     "expected_diagnostics",
     "expected_error",
@@ -485,7 +467,8 @@ fn outcome_matches(input: &str, obj: &serde_json::Map<String, JsonV>) -> Option<
     let labels = obj.get("expected_labels");
     let sessions = obj.get("expected_sessions_per_phase");
     let clones = obj.get("expected_clone_annotations");
-    if count.is_none() && labels.is_none() && sessions.is_none() && clones.is_none() {
+    let advance = obj.get("expected_advance");
+    if [count, labels, sessions, clones, advance].iter().all(Option::is_none) {
         return None;
     }
     let Ok(TopLevel::PhaseSequence(sequence)) = parse_top_level(input) else {
@@ -504,8 +487,53 @@ fn outcome_matches(input: &str, obj: &serde_json::Map<String, JsonV>) -> Option<
         count.map_or(true, |want| want.as_u64() == Some(phases.len() as u64))
             && labels.map_or(true, |want| *want == got_labels)
             && sessions.map_or(true, |want| *want == got_sessions)
-            && clones.map_or(true, |want| clone_annotations_match(phases, want)),
+            && clones.map_or(true, |want| clone_annotations_match(phases, want))
+            && advance.map_or(true, |want| advance_matches(phases, want)),
     )
+}
+
+/// `expected_advance` is the condition of every phase the block generates.
+/// The keys a case does not name must be absent.
+fn advance_matches(phases: &[Phase], want: &JsonV) -> bool {
+    !phases.is_empty()
+        && phases
+            .iter()
+            .all(|p| p.advance.as_ref().map(advance_json) == Some(normalized(want)))
+}
+
+/// The fixture form of an advance condition.
+fn advance_json(advance: &AdvanceCondition) -> JsonV {
+    let mut out = serde_json::Map::new();
+    match advance {
+        AdvanceCondition::Manual => {}
+        AdvanceCondition::Criterion(criterion) => out = criterion_json(criterion),
+        AdvanceCondition::All(criteria) | AdvanceCondition::Any(criteria) => {
+            let list = criteria.iter().map(|c| JsonV::Object(criterion_json(c))).collect();
+            out.insert("criteria".into(), JsonV::Array(list));
+        }
+    }
+    out.insert("type".into(), "AdvanceCondition".into());
+    let kind = match advance {
+        AdvanceCondition::Manual => "manual",
+        AdvanceCondition::Criterion(_) => "criterion",
+        AdvanceCondition::All(_) => "all",
+        AdvanceCondition::Any(_) => "any",
+    };
+    out.insert("kind".into(), kind.into());
+    JsonV::Object(out)
+}
+
+fn criterion_json(criterion: &AdvanceCriterion) -> serde_json::Map<String, JsonV> {
+    let mut out = serde_json::Map::new();
+    out.insert("metric".into(), criterion.metric.clone().into());
+    out.insert("comparison".into(), criterion.comparison.symbol().into());
+    out.insert("threshold".into(), criterion.threshold.into());
+    out.insert("window".into(), (criterion.window as f64).into());
+    out.insert("window_unit".into(), criterion.window_unit.name().into());
+    if let Some(consecutive) = criterion.consecutive {
+        out.insert("consecutive".into(), (consecutive as f64).into());
+    }
+    out
 }
 
 /// `expected_clone_annotations` names, for each clone, all annotations it

@@ -4,6 +4,8 @@
 //! implementation. Each variant corresponds to a single terminal in the
 //! DSL grammar (`schema/operant/grammar.ebnf`).
 
+use crate::errors::{DslError, Result, SourceSpan};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenType {
     ScheduleType,
@@ -40,6 +42,9 @@ pub enum TokenType {
     Indent,
     Dedent,
     Gte,
+    Lte,
+    Gt,
+    Lt,
     Percent,
     Phase,
     Sessions,
@@ -69,5 +74,16 @@ pub struct Token {
 impl Token {
     pub fn new(ty: TokenType, value: impl Into<String>, line: usize, col: usize) -> Self {
         Self { ty, value: value.into(), line, col }
+    }
+
+    pub(crate) fn span(&self) -> SourceSpan {
+        SourceSpan::new(self.line, self.col)
+    }
+
+    /// The value of a number token.
+    pub(crate) fn number(&self) -> Result<f64> {
+        self.value
+            .parse()
+            .map_err(|_| DslError::parse(format!("invalid number: {}", self.value), self.span()))
     }
 }

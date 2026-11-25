@@ -31,10 +31,11 @@ use crate::ast::{
     PunishParam, ResponseCost, ResponseCostWrapped, ScheduleExpr, ScheduleType, SecondOrder,
     SecondOrderSlot, Special, SpecialKind, Timeout, TimeoutWrapped, TrialBased, TrialParam,
 };
+use crate::criterion::CriterionClauses;
 use crate::enums::{Combinator, Distribution, Domain, KW_ARG_KEYWORDS, LOWERCASE_RESERVED};
 use crate::errors::{DslError, DslErrorKind, Result, SourceSpan};
 use crate::lexer::tokenize;
-use crate::progressive::{intercalate, CriterionTemplate, Interleave, SessionCount, Steps};
+use crate::progressive::{intercalate, Interleave, Steps};
 use crate::serializer::expr_to_json;
 use crate::tokens::{Token, TokenType};
 
@@ -88,18 +89,30 @@ pub fn parse_top_level(source: &str) -> Result<TopLevel> {
         }
     };
     let mut p = Parser::new(tokens);
-    p.parse_top_level()
+    match (p.parse_top_level(), p.problem) {
+        (Err(e), _) if e.kind != DslErrorKind::Semantic => Err(e),
+        (_, Some(problem)) => Err(problem),
+        (parsed, None) => parsed,
+    }
 }
 
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     warnings: Vec<String>,
+    /// The first problem the checks of the experiment layer found. It is
+    /// reported when the whole source is read, after any syntax error.
+    problem: Option<DslError>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, warnings: Vec::new() }
+        Self { tokens, pos: 0, warnings: Vec::new(), problem: None }
+    }
+
+    /// Keep `problem` for when the whole source is read.
+    pub(crate) fn note(&mut self, problem: DslError) {
+        self.problem.get_or_insert(problem);
     }
 
     pub(crate) fn peek(&self) -> &Token {
@@ -198,7 +211,15 @@ impl Parser {
     ) -> Result<crate::experiment::Paper> {
         let mut experiments: Vec<crate::experiment::Experiment> = Vec::new();
         while self.at(TokenType::Experiment) {
-            experiments.push(self.parse_experiment_block()?);
+            let span = self.label_span();
+            let experiment = self.parse_experiment_block()?;
+            if experiments.iter().any(|e| e.label == experiment.label) {
+                self.note(DslError::semantic(
+                    format!("DUPLICATE_EXPERIMENT_LABEL: '{}'", experiment.label),
+                    span,
+                ));
+            }
+            experiments.push(experiment);
             self.skip_newlines();
         }
         if !self.at(TokenType::Eof) {
@@ -263,6 +284,7 @@ impl Parser {
                     crate::experiment::ExperimenterJudgment,
                 ),
                 annotations: Vec::new(),
+                advance: None,
             });
         }
         Ok(crate::experiment::Experiment {
@@ -446,16 +468,23 @@ impl Parser {
         })
     }
 
+    /// Where the label of the block at the current position is.
+    fn label_span(&self) -> SourceSpan {
+        self.peek_at(1).unwrap_or(self.peek()).span()
+    }
+
     /// The phase / shaping / progressive blocks of one sequence, expanded.
     fn parse_phase_blocks(&mut self) -> Result<Vec<crate::experiment::Phase>> {
         let mut phases: Vec<crate::experiment::Phase> = Vec::new();
+        // For each of `phases`, the label of the block it comes from.
+        let mut spans: Vec<SourceSpan> = Vec::new();
         let mut templates: BTreeSet<String> = BTreeSet::new();
-        let mut clones: BTreeSet<String> = BTreeSet::new();
         while self.at_any(&[
             TokenType::Phase,
             TokenType::Shaping,
             TokenType::Progressive,
         ]) {
+            let span = self.label_span();
             if self.at(TokenType::Phase) {
                 phases.push(self.parse_phase_block()?);
             } else if self.at(TokenType::Shaping) {
@@ -464,25 +493,17 @@ impl Parser {
                 let block = self.parse_progressive_block(&phases)?;
                 phases.extend(block.phases);
                 templates.extend(block.templates);
-                clones.extend(block.clones);
             }
+            spans.resize(phases.len(), span);
             self.skip_newlines();
         }
-        if let Some(label) = clones
-            .iter()
-            .find(|label| phases.iter().filter(|p| p.label == **label).count() > 1)
-        {
-            let t = self.peek();
-            return Err(DslError::semantic(
-                format!("DUPLICATE_PHASE_NAME: '{label}' is also the label of an interleave clone"),
-                SourceSpan::new(t.line, t.col),
-            ));
+        if let Err(problem) = check_labels(&phases, &spans) {
+            self.note(problem);
         }
-        // Resolve `use <Label>` phase references to the referenced phase's
-        // schedule (backward-only lookup; forward references are left as
-        // PhaseRef until a later analyzer pass adds the richer error model).
         // A template can be named by `use`, so it is taken out after this.
-        resolve_phase_refs(&mut phases);
+        if let Err(problem) = resolve_phase_refs(&mut phases, &spans) {
+            self.note(problem);
+        }
         phases.retain(|p| !templates.contains(&p.label));
         Ok(phases)
     }
@@ -499,9 +520,9 @@ impl Parser {
 
         // Collect steps lists (one or more `steps <ident> = [val, ...]` lines).
         let mut steps = Steps::default();
-        let mut criterion = CriterionTemplate::default();
+        let mut criterion = CriterionClauses::default();
         let mut interleaves: Vec<Interleave> = Vec::new();
-        let mut has_advance = false;
+        let mut advance: Option<crate::experiment::AdvanceCondition> = None;
         loop {
             self.skip_newlines();
             if self.at(TokenType::Steps) {
@@ -512,81 +533,39 @@ impl Parser {
                 let mut vals = Vec::new();
                 if !self.at(TokenType::RBracket) {
                     let n = self.expect(TokenType::Number, "steps value")?;
-                    vals.push(n.value.parse::<f64>().unwrap_or(0.0));
+                    vals.push(n.number()?);
                     while self.at(TokenType::Comma) {
                         self.advance();
                         let n = self.expect(TokenType::Number, "steps value")?;
-                        vals.push(n.value.parse::<f64>().unwrap_or(0.0));
+                        vals.push(n.number()?);
                     }
                 }
                 self.expect(TokenType::RBracket, "] on steps")?;
-                steps.declare(name_tok.value, vals);
+                steps.declare(name_tok, vals)?;
                 continue;
             }
             if self.at(TokenType::Interleave) {
                 interleaves.push(self.parse_interleave(&label_tok.value)?);
                 continue;
             }
-            if self.at(TokenType::Sessions) {
-                self.advance();
-                if self.at(TokenType::Equals) {
-                    self.advance();
-                    criterion.exactly(self.parse_session_count("sessions count")?);
-                } else if self.at(TokenType::Gte) {
-                    self.advance();
-                    criterion.at_least(self.parse_session_count("min sessions")?);
-                }
-                continue;
-            }
-            if self.at(TokenType::Stable) {
-                self.advance();
-                self.expect(TokenType::LParen, "( after stable")?;
-                let method_tok = self.expect(TokenType::Identifier, "stability method")?;
-                let mut window_sessions: Option<i64> = None;
-                while self.at(TokenType::Comma) {
-                    self.advance();
-                    let key = self.expect(TokenType::Identifier, "stable kwarg")?;
-                    self.expect(TokenType::Equals, "=")?;
-                    match key.value.as_str() {
-                        "window" => {
-                            let nt = self.expect(TokenType::Number, "window")?;
-                            window_sessions = Some(nt.value.parse().unwrap_or(0));
-                        }
-                        _ => {
-                            let _ = self.advance();
-                        }
-                    }
-                }
-                self.expect(TokenType::RParen, ") on stable")?;
-                criterion.stable(crate::experiment::Stability {
-                    method: method_tok.value,
-                    window_sessions,
-                    max_change_pct: None,
-                    min_sessions: None,
-                    measure: None,
-                });
+            if self.parse_criterion_clause(&mut criterion, true)? {
                 continue;
             }
             if self.at(TokenType::Advance) {
-                // `advance when criterion(...)` / `all(...)` / `manual`.
-                // Currently recorded in the AST via shared_annotations is not
-                // implemented; skip tokens until newline.
-                has_advance = true;
-                while !self.at(TokenType::Newline) && !self.at(TokenType::Eof) {
-                    self.advance();
+                let span = self.peek().span();
+                let condition = self.parse_advance()?;
+                if advance.replace(condition).is_some() {
+                    self.note(DslError::semantic(
+                        format!(
+                            "DUPLICATE_PROGRESSIVE_ADVANCE: '{}' has more than one 'advance when'",
+                            label_tok.value
+                        ),
+                        span,
+                    ));
                 }
                 continue;
             }
             break;
-        }
-        if has_advance {
-            // Warn when a progressive block specifies an advance condition
-            // but has only one step — the advance condition is vacuous.
-            if steps.len() == 1 {
-                if !self.warnings.iter().any(|w| w == "ADVANCE_SINGLE_STEP") {
-                    self.warnings.push("ADVANCE_SINGLE_STEP".into());
-                }
-            }
         }
         // Capture the schedule template token range by scanning to the next
         // top-level boundary (another top-level block keyword at column 1, or
@@ -613,36 +592,65 @@ impl Parser {
 
         let template = self.tokens[start..end].to_vec();
 
-        let generated = (0..steps.len())
-            .map(|i| {
+        let gated = matches!(&advance, Some(a) if *a != crate::experiment::AdvanceCondition::Manual);
+        let checked = steps
+            .check(&label_tok)
+            .and_then(|()| match gated && criterion.has_exact_count() {
+                true => Err(DslError::semantic(
+                    "ADVANCE_FIXED_SESSIONS_CONFLICT: 'sessions = N' leaves nothing for \
+                     'advance when' to decide; use 'sessions >= N'",
+                    label_tok.span(),
+                )),
+                false => Ok(()),
+            })
+            .and_then(|()| steps.check_placeholders(&template))
+            .and_then(|()| {
+                (0..steps.len()).map(|i| criterion.at_step(&steps, i)).collect::<Result<Vec<_>>>()
+            });
+        let criteria = match checked {
+            Ok(criteria) => criteria,
+            Err(problem) => {
+                self.note(problem);
+                return match parse_schedule_template(steps.substitute(&template, 0)) {
+                    Err(e) if e.kind != DslErrorKind::Semantic => Err(e),
+                    _ => Ok(ProgressiveBlock::default()),
+                };
+            }
+        };
+        // With one step there is nothing to advance to.
+        let single_step = "ADVANCE_SINGLE_STEP";
+        if gated && steps.len() == 1 && !self.warnings.iter().any(|w| w == single_step) {
+            self.warnings.push(single_step.into());
+        }
+
+        let generated = criteria
+            .into_iter()
+            .enumerate()
+            .map(|(i, criterion)| {
                 Ok(crate::experiment::Phase {
                     label: format!("{}_{}", label_tok.value, i + 1),
                     schedule: crate::experiment::PhaseSchedule::Operant(
                         parse_schedule_template(steps.substitute(&template, i))?,
                     ),
-                    criterion: criterion.at_step(&steps, i)?,
+                    criterion,
                     annotations: Vec::new(),
+                    advance: advance.clone(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let generated_labels: BTreeSet<String> =
-            generated.iter().map(|p| p.label.clone()).collect();
 
-        let templates = interleaves
-            .iter()
-            .map(|entry| self.interleave_template(&entry.target, declared))
-            .collect::<Result<Vec<_>>>()?;
+        let mut templates = Vec::new();
+        for entry in &interleaves {
+            match self.interleave_template(&entry.target, declared) {
+                Ok(phase) => templates.push(phase),
+                Err(problem) => self.note(problem),
+            }
+        }
         // The flag of the last entry holds for all of them.
         let trailing = interleaves.last().map_or(false, |entry| !entry.no_trailing);
-        let phases = intercalate(generated, &templates, trailing);
         Ok(ProgressiveBlock {
+            phases: intercalate(generated, &templates, trailing),
             templates: templates.into_iter().map(|t| t.label).collect(),
-            clones: phases
-                .iter()
-                .map(|p| p.label.clone())
-                .filter(|label| !generated_labels.contains(label))
-                .collect(),
-            phases,
         })
     }
 
@@ -651,9 +659,9 @@ impl Parser {
         self.expect(TokenType::Interleave, "interleave")?;
         let target = self.expect(TokenType::Identifier, "interleave phase label")?;
         if target.value == block {
-            return Err(DslError::semantic(
+            self.note(DslError::semantic(
                 format!("PROGRESSIVE_SELF_INTERLEAVE: '{block}' names itself"),
-                SourceSpan::new(target.line, target.col),
+                target.span(),
             ));
         }
         let no_trailing = self.at(TokenType::NoTrailing);
@@ -684,15 +692,6 @@ impl Parser {
         Err(DslError::semantic(message, SourceSpan::new(target.line, target.col)))
     }
 
-    /// A number, or a placeholder for the value of a steps variable.
-    fn parse_session_count(&mut self, ctx: &str) -> Result<SessionCount> {
-        if self.at(TokenType::Placeholder) {
-            return Ok(SessionCount::Placeholder(self.advance()));
-        }
-        let number = self.expect(TokenType::Number, ctx)?;
-        Ok(SessionCount::Literal(number.value.parse().unwrap_or(0)))
-    }
-
     /// `[S_1, S_2, ...]` of a staged shaping block.
     fn parse_stages(&mut self) -> Result<Vec<ScheduleExpr>> {
         self.expect(TokenType::LBracket, "[ after stages =")?;
@@ -721,82 +720,10 @@ impl Parser {
         let mut percentile_window: Option<i64> = None;
         let mut percentile_dir: Option<String> = None;
         let mut stages: Option<Vec<ScheduleExpr>> = None;
-        let mut user_criterion: Option<crate::experiment::Criterion> = None;
-        let mut min_sessions: Option<i64> = None;
+        let mut clauses = CriterionClauses::default();
         loop {
             self.skip_newlines();
-            if self.at(TokenType::Sessions) {
-                self.advance();
-                if self.at(TokenType::Equals) {
-                    self.advance();
-                    let nt = self.expect(TokenType::Number, "sessions count")?;
-                    user_criterion =
-                        Some(crate::experiment::Criterion::FixedSessions(
-                            crate::experiment::FixedSessions {
-                                count: nt.value.parse().unwrap_or(0),
-                            },
-                        ));
-                } else if self.at(TokenType::Gte) {
-                    self.advance();
-                    let nt = self.expect(TokenType::Number, "min sessions")?;
-                    let n: i64 = nt.value.parse().unwrap_or(0);
-                    min_sessions = Some(n);
-                    // If a stable() criterion was already declared, attach
-                    // min_sessions to it retroactively.
-                    if let Some(crate::experiment::Criterion::Stability(s)) =
-                        user_criterion.as_mut()
-                    {
-                        s.min_sessions = Some(n);
-                    }
-                }
-                continue;
-            }
-            if self.at(TokenType::Stable) {
-                self.advance();
-                self.expect(TokenType::LParen, "( after stable")?;
-                let method_tok = self.expect(TokenType::Identifier, "stability method")?;
-                let mut window_sessions: Option<i64> = None;
-                let mut max_change_pct: Option<f64> = None;
-                let mut measure: Option<String> = None;
-                while self.at(TokenType::Comma) {
-                    self.advance();
-                    let key = self.expect(TokenType::Identifier, "stable kwarg")?;
-                    self.expect(TokenType::Equals, "=")?;
-                    match key.value.as_str() {
-                        "window" => {
-                            let nt = self.expect(TokenType::Number, "window")?;
-                            window_sessions = Some(nt.value.parse().unwrap_or(0));
-                        }
-                        "threshold" => {
-                            let nt = self.expect(TokenType::Number, "threshold")?;
-                            let v: f64 = nt.value.parse().unwrap_or(0.0);
-                            if self.at(TokenType::Percent) {
-                                self.advance();
-                            }
-                            max_change_pct = Some(v);
-                        }
-                        "measure" => {
-                            let vt = self.expect(TokenType::Identifier, "measure")?;
-                            measure = Some(vt.value);
-                        }
-                        _ => {
-                            return Err(DslError::parse(
-                                format!("unknown stable kwarg '{}'", key.value),
-                                SourceSpan::new(key.line, key.col),
-                            ))
-                        }
-                    }
-                }
-                self.expect(TokenType::RParen, ") on stable")?;
-                user_criterion = Some(crate::experiment::Criterion::Stability(
-                    crate::experiment::Stability {
-                        method: method_tok.value,
-                        window_sessions,
-                        max_change_pct,
-                        min_sessions,
-                        measure,
-                    },
-                ));
+            if self.parse_criterion_clause(&mut clauses, false)? {
                 continue;
             }
             if !self.at(TokenType::Identifier) {
@@ -876,21 +803,6 @@ impl Parser {
                     });
                 }
                 _ => {}
-            }
-        }
-        // Promote min_sessions into a Stability criterion if stable() was
-        // not seen but sessions >= N was declared.
-        if user_criterion.is_none() {
-            if let Some(n) = min_sessions {
-                user_criterion = Some(crate::experiment::Criterion::Stability(
-                    crate::experiment::Stability {
-                        method: String::new(),
-                        window_sessions: None,
-                        max_change_pct: None,
-                        min_sessions: Some(n),
-                        measure: None,
-                    },
-                ));
             }
         }
         let target = target.ok_or_else(|| {
@@ -1009,11 +921,7 @@ impl Parser {
             )],
             _ => vec![(label, ScheduleExpr::Special(Special { kind: SpecialKind::Crf }))],
         };
-        let criterion = user_criterion.unwrap_or(
-            crate::experiment::Criterion::ExperimenterJudgment(
-                crate::experiment::ExperimenterJudgment,
-            ),
-        );
+        let criterion = self.shared_criterion(&clauses);
         Ok(schedules
             .into_iter()
             .map(|(label, schedule)| crate::experiment::Phase {
@@ -1021,8 +929,19 @@ impl Parser {
                 schedule: crate::experiment::PhaseSchedule::Operant(schedule),
                 criterion: criterion.clone(),
                 annotations: vec![proc_ann.clone()],
+                advance: None,
             })
             .collect())
+    }
+
+    /// The criterion of a block without steps.
+    fn shared_criterion(&mut self, clauses: &CriterionClauses) -> crate::experiment::Criterion {
+        clauses.at_step(&Steps::default(), 0).unwrap_or_else(|problem| {
+            self.note(problem);
+            crate::experiment::Criterion::ExperimenterJudgment(
+                crate::experiment::ExperimenterJudgment,
+            )
+        })
     }
 
     fn parse_phase_block(&mut self) -> Result<crate::experiment::Phase> {
@@ -1047,91 +966,12 @@ impl Parser {
         // `sessions >= N`), optional stable(...) line, schedule-level
         // annotations, and one schedule expression. Each line is separated
         // by Newline.
-        let mut criterion: Option<crate::experiment::Criterion> = None;
-        let mut min_sessions: Option<i64> = None;
+        let mut clauses = CriterionClauses::default();
         let mut phase_annotations: Vec<Annotation> = Vec::new();
 
         loop {
             self.skip_newlines();
-            if self.at(TokenType::Sessions) {
-                self.advance();
-                if self.at(TokenType::Equals) {
-                    self.advance();
-                    let nt = self.expect(TokenType::Number, "sessions count")?;
-                    let n: i64 = nt.value.parse().map_err(|_| {
-                        DslError::parse(
-                            format!("invalid sessions: {}", nt.value),
-                            SourceSpan::new(nt.line, nt.col),
-                        )
-                    })?;
-                    criterion = Some(crate::experiment::Criterion::FixedSessions(
-                        crate::experiment::FixedSessions { count: n },
-                    ));
-                } else if self.at(TokenType::Gte) {
-                    self.advance();
-                    let nt = self.expect(TokenType::Number, "min sessions")?;
-                    min_sessions = Some(nt.value.parse().unwrap_or(0));
-                } else {
-                    let t = self.peek();
-                    return Err(DslError::parse(
-                        format!(
-                            "expected '=' or '>=' after 'sessions', got {:?} '{}'",
-                            t.ty, t.value
-                        ),
-                        SourceSpan::new(t.line, t.col),
-                    ));
-                }
-                self.skip_newlines();
-                continue;
-            }
-            if self.at(TokenType::Stable) {
-                self.advance();
-                self.expect(TokenType::LParen, "( after stable")?;
-                let method_tok =
-                    self.expect(TokenType::Identifier, "stability method")?;
-                let mut window_sessions: Option<i64> = None;
-                let mut max_change_pct: Option<f64> = None;
-                let mut measure: Option<String> = None;
-                while self.at(TokenType::Comma) {
-                    self.advance();
-                    let key = self.expect(TokenType::Identifier, "stable kwarg")?;
-                    self.expect(TokenType::Equals, "=")?;
-                    match key.value.as_str() {
-                        "window" => {
-                            let nt = self.expect(TokenType::Number, "window")?;
-                            window_sessions = Some(nt.value.parse().unwrap_or(0));
-                        }
-                        "threshold" => {
-                            let nt = self.expect(TokenType::Number, "threshold")?;
-                            let v: f64 = nt.value.parse().unwrap_or(0.0);
-                            if self.at(TokenType::Percent) {
-                                self.advance();
-                            }
-                            max_change_pct = Some(v);
-                        }
-                        "measure" => {
-                            let vt = self.expect(TokenType::Identifier, "measure value")?;
-                            measure = Some(vt.value);
-                        }
-                        _ => {
-                            return Err(DslError::parse(
-                                format!("unknown stable kwarg '{}'", key.value),
-                                SourceSpan::new(key.line, key.col),
-                            ))
-                        }
-                    }
-                }
-                self.expect(TokenType::RParen, ") on stable")?;
-                criterion = Some(crate::experiment::Criterion::Stability(
-                    crate::experiment::Stability {
-                        method: method_tok.value,
-                        window_sessions,
-                        max_change_pct,
-                        min_sessions,
-                        measure,
-                    },
-                ));
-                self.skip_newlines();
+            if self.parse_criterion_clause(&mut clauses, false)? {
                 continue;
             }
             if self.at(TokenType::At) {
@@ -1162,14 +1002,13 @@ impl Parser {
             self.skip_newlines();
         }
 
-        let criterion = criterion.unwrap_or(crate::experiment::Criterion::ExperimenterJudgment(
-            crate::experiment::ExperimenterJudgment,
-        ));
+        let criterion = self.shared_criterion(&clauses);
         Ok(crate::experiment::Phase {
             label: label_tok.value,
             schedule: phase_schedule,
             criterion,
             annotations: phase_annotations,
+            advance: None,
         })
     }
 
@@ -5435,10 +5274,10 @@ fn resolve_slot(
 
 /// The phases a progressive block expands to, with the labels of the phases
 /// it took as templates and of the clones it made from them.
+#[derive(Default)]
 struct ProgressiveBlock {
     phases: Vec<crate::experiment::Phase>,
     templates: Vec<String>,
-    clones: Vec<String>,
 }
 
 /// The schedule of one generated phase. Annotations can follow the schedule
@@ -5472,22 +5311,41 @@ fn parse_schedule_template(mut tokens: Vec<Token>) -> Result<ScheduleExpr> {
     Ok(ScheduleExpr::Annotated(Box::new(AnnotatedSchedule { expr, annotations })))
 }
 
-fn resolve_phase_refs(phases: &mut [crate::experiment::Phase]) {
-    let mut label_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, ph) in phases.iter().enumerate() {
-        label_to_idx.entry(ph.label.clone()).or_insert(i);
+/// No two phases have the same label, generated phases and clones included.
+/// A template is one of them.
+fn check_labels(phases: &[crate::experiment::Phase], spans: &[SourceSpan]) -> Result<()> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (phase, span) in phases.iter().zip(spans) {
+        if !seen.insert(&phase.label) {
+            return Err(DslError::semantic(
+                format!("DUPLICATE_PHASE_NAME: '{}' is the label of another phase", phase.label),
+                *span,
+            ));
+        }
     }
+    Ok(())
+}
+
+/// Put the schedule of the phase `use <Label>` names in its place. The phase
+/// must come before.
+fn resolve_phase_refs(
+    phases: &mut [crate::experiment::Phase],
+    spans: &[SourceSpan],
+) -> Result<()> {
     for i in 0..phases.len() {
-        let target_label = match &phases[i].schedule {
+        let target = match &phases[i].schedule {
             crate::experiment::PhaseSchedule::PhaseRef(r) => r.target_label.clone(),
             _ => continue,
         };
-        if let Some(&j) = label_to_idx.get(&target_label) {
-            if j < i {
-                phases[i].schedule = phases[j].schedule.clone();
-            }
-        }
+        let Some(named) = phases[..i].iter().find(|p| p.label == target) else {
+            return Err(DslError::semantic(
+                format!("UNDEFINED_PHASE_REF: no phase '{target}' before '{}'", phases[i].label),
+                spans[i],
+            ));
+        };
+        phases[i].schedule = named.schedule.clone();
     }
+    Ok(())
 }
 
 fn is_declaration_mode_mts(expr: &ScheduleExpr) -> bool {

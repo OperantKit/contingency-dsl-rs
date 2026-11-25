@@ -3,9 +3,11 @@
 //! See `../contingency-dsl/` for the language specification. The Python
 //! reference implementation lives in `../contingency-dsl-py`.
 
+mod advance;
 pub mod algebra;
 pub mod annotations;
 pub mod ast;
+mod criterion;
 pub mod enums;
 pub mod errors;
 pub mod experiment;

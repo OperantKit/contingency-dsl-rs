@@ -2,37 +2,92 @@
 //! `interleave` puts between the generated phases.
 
 use crate::errors::{DslError, Result, SourceSpan};
-use crate::experiment::{
-    Criterion, ExperimenterJudgment, FixedSessions, Phase, Stability,
-};
+use crate::experiment::Phase;
 use crate::tokens::{Token, TokenType};
 
 /// The `steps <name> = [...]` lists of one block. They are read in lockstep.
 #[derive(Default)]
 pub(crate) struct Steps {
-    lists: Vec<(String, Vec<f64>)>,
+    lists: Vec<(Token, Vec<f64>)>,
 }
 
 impl Steps {
-    pub(crate) fn declare(&mut self, name: String, values: Vec<f64>) {
+    pub(crate) fn declare(&mut self, name: Token, values: Vec<f64>) -> Result<()> {
+        if self.values(&name.value).is_some() {
+            return Err(DslError::parse(
+                format!("duplicate steps variable '{}'", name.value),
+                name.span(),
+            ));
+        }
         self.lists.push((name, values));
+        Ok(())
     }
 
-    /// The number of steps, which is that of the first list.
+    /// The number of steps, which is that of every list once [`Steps::check`]
+    /// passed.
     pub(crate) fn len(&self) -> usize {
         self.lists.first().map_or(0, |(_, values)| values.len())
     }
 
+    /// The block at `block` declares lists of one length, with a value or more.
+    pub(crate) fn check(&self, block: &Token) -> Result<()> {
+        if self.lists.is_empty() {
+            return Err(empty_steps(&block.value, block.span()));
+        }
+        for (name, values) in &self.lists {
+            if values.is_empty() {
+                return Err(empty_steps(&name.value, name.span()));
+            }
+            if values.len() != self.len() {
+                return Err(DslError::semantic(
+                    format!(
+                        "PROGRESSIVE_STEPS_LENGTH_MISMATCH: '{}' has {} values, not {}",
+                        name.value,
+                        values.len(),
+                        self.len()
+                    ),
+                    name.span(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every placeholder of the template, also of those inside string
+    /// literals, names a list.
+    pub(crate) fn check_placeholders(&self, template: &[Token]) -> Result<()> {
+        for tok in template {
+            let names = match tok.ty {
+                TokenType::Placeholder => vec![tok.value.as_str()],
+                TokenType::StringLiteral => placeholders_in(&tok.value),
+                _ => Vec::new(),
+            };
+            if let Some(name) = names.into_iter().find(|name| self.values(name).is_none()) {
+                return Err(undefined_variable(name, tok.span()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of the placeholder `tok` at step `index`.
+    pub(crate) fn value_of(&self, tok: &Token, index: usize) -> Result<f64> {
+        self.values(&tok.value)
+            .and_then(|values| values.get(index).copied())
+            .ok_or_else(|| undefined_variable(&tok.value, tok.span()))
+    }
+
     /// The template tokens with the values of step `index` in place of the
-    /// placeholders, also of those inside string literals.
+    /// placeholders, also of those inside string literals. A placeholder
+    /// without a value becomes 1, so that the syntax of a template whose
+    /// placeholders are wrong can be read.
     pub(crate) fn substitute(&self, template: &[Token], index: usize) -> Vec<Token> {
         template
             .iter()
             .map(|tok| match tok.ty {
-                TokenType::Placeholder => match self.value(&tok.value, index) {
-                    Some(v) => Token::new(TokenType::Number, text_of(v), tok.line, tok.col),
-                    None => tok.clone(),
-                },
+                TokenType::Placeholder => {
+                    let value = self.value_of(tok, index).unwrap_or(1.0);
+                    Token::new(TokenType::Number, text_of(value), tok.line, tok.col)
+                }
                 TokenType::StringLiteral => {
                     Token { value: self.substitute_text(&tok.value, index), ..tok.clone() }
                 }
@@ -44,16 +99,41 @@ impl Steps {
     fn substitute_text(&self, text: &str, index: usize) -> String {
         self.lists.iter().fold(text.to_string(), |text, (name, values)| {
             match values.get(index) {
-                Some(v) => text.replace(&format!("{{{name}}}"), &text_of(*v)),
+                Some(v) => text.replace(&format!("{{{}}}", name.value), &text_of(*v)),
                 None => text,
             }
         })
     }
 
-    fn value(&self, name: &str, index: usize) -> Option<f64> {
-        let (_, values) = self.lists.iter().find(|(n, _)| n == name)?;
-        values.get(index).copied()
+    fn values(&self, name: &str) -> Option<&[f64]> {
+        let (_, values) = self.lists.iter().find(|(n, _)| n.value == name)?;
+        Some(values)
     }
+}
+
+fn empty_steps(name: &str, span: SourceSpan) -> DslError {
+    DslError::semantic(format!("PROGRESSIVE_EMPTY_STEPS: '{name}' has no step values"), span)
+}
+
+fn undefined_variable(name: &str, span: SourceSpan) -> DslError {
+    DslError::semantic(
+        format!("PROGRESSIVE_UNDEFINED_VARIABLE: placeholder '{{{name}}}' has no steps declaration"),
+        span,
+    )
+}
+
+/// The names in `{name}` in a text. A name starts with a lower-case letter or
+/// an underscore, as a steps variable does.
+fn placeholders_in(text: &str) -> Vec<&str> {
+    text.split('{')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        .collect()
 }
 
 /// A step value as it is written in the source: `2` rather than `2.0`.
@@ -62,98 +142,6 @@ fn text_of(value: f64) -> String {
         format!("{}", value as i64)
     } else {
         format!("{}", value)
-    }
-}
-
-/// The right-hand side of `sessions = ...` / `sessions >= ...`.
-pub(crate) enum SessionCount {
-    Literal(i64),
-    Placeholder(Token),
-}
-
-impl SessionCount {
-    fn at_step(&self, steps: &Steps, index: usize) -> Result<i64> {
-        let tok = match self {
-            SessionCount::Literal(n) => return Ok(*n),
-            SessionCount::Placeholder(tok) => tok,
-        };
-        let span = SourceSpan::new(tok.line, tok.col);
-        let Some((_, values)) = steps.lists.iter().find(|(name, _)| *name == tok.value) else {
-            return Err(DslError::semantic(
-                format!(
-                    "PROGRESSIVE_UNDEFINED_VARIABLE: placeholder '{{{}}}' has no steps declaration",
-                    tok.value
-                ),
-                span,
-            ));
-        };
-        let Some(value) = values.get(index).copied() else {
-            return Err(DslError::semantic(
-                format!("PROGRESSIVE_STEPS_LENGTH_MISMATCH: '{}' is too short", tok.value),
-                span,
-            ));
-        };
-        if value < 1.0 || value.fract() != 0.0 {
-            return Err(DslError::semantic(
-                format!(
-                    "SESSION_NONPOSITIVE: step {} of '{}' is {}, not a positive integer",
-                    index + 1,
-                    tok.value,
-                    text_of(value)
-                ),
-                span,
-            ));
-        }
-        Ok(value as i64)
-    }
-}
-
-/// The criterion clauses of a block, before the values of a step are put in.
-#[derive(Default)]
-pub(crate) struct CriterionTemplate {
-    main: Option<Main>,
-    minimum: Option<SessionCount>,
-}
-
-enum Main {
-    Exactly(SessionCount),
-    Stable(Stability),
-}
-
-impl CriterionTemplate {
-    pub(crate) fn exactly(&mut self, count: SessionCount) {
-        self.main = Some(Main::Exactly(count));
-    }
-
-    pub(crate) fn at_least(&mut self, count: SessionCount) {
-        self.minimum = Some(count);
-    }
-
-    pub(crate) fn stable(&mut self, stability: Stability) {
-        self.main = Some(Main::Stable(stability));
-    }
-
-    pub(crate) fn at_step(&self, steps: &Steps, index: usize) -> Result<Criterion> {
-        let min_sessions = match &self.minimum {
-            Some(count) => Some(count.at_step(steps, index)?),
-            None => None,
-        };
-        Ok(match &self.main {
-            Some(Main::Exactly(count)) => {
-                Criterion::FixedSessions(FixedSessions { count: count.at_step(steps, index)? })
-            }
-            Some(Main::Stable(stability)) => {
-                Criterion::Stability(Stability { min_sessions, ..stability.clone() })
-            }
-            None if min_sessions.is_some() => Criterion::Stability(Stability {
-                method: String::new(),
-                window_sessions: None,
-                max_change_pct: None,
-                min_sessions,
-                measure: None,
-            }),
-            None => Criterion::ExperimenterJudgment(ExperimenterJudgment),
-        })
     }
 }
 
@@ -179,6 +167,7 @@ pub(crate) fn intercalate(
             .filter(|_| with_gap)
             .map(|template| Phase {
                 label: format!("{}_after_{}", template.label, phase.label),
+                advance: None,
                 ..template.clone()
             })
             .collect();

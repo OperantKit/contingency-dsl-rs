@@ -38,9 +38,9 @@ disjointness 検査)。サードパーティの crate は本 trait を実装し�
 - **diagnostics** — 注釈のケースで `expected_diagnostics` のあるものは構文解析が通り、挙げられた各コードを拡張の registry が報告する (この crate でも Python の検査器でも出ない 4 件は [`tests/conformance_annotations.rs`](tests/conformance_annotations.rs) に並べてある)
 - **algebra** — `lhs` / `rhs` / `relation` のあるケースで両辺を簡約し、`equivalent` なら Conc / Alt / Conj の成分の順序を除いて同じ結果になる (`not_equivalent` なら異なる)
 - **t-tau** — `representations/t-tau/` のケースが、対応する T-τ のパラメータかスケジュールに変換され、注釈を保ち、誤りのケースは対応する誤りで拒否される
-- **outcome** — `errors` の一覧か `expected_error` のオブジェクトのあるケースが、挙げられた誤りのどれかで拒否される (パーサは最初の誤りで止まるので、一覧の残りは比べない)。`expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` / `expected_clone_annotations` のあるケースは、そのフェーズに展開される
+- **outcome** — `errors` の一覧か `expected_error` のオブジェクトのあるケースが、挙げられた誤りのどれかで拒否される (パーサは最初の誤りで止まるので、一覧の残りは比べない)。`expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` / `expected_clone_annotations` / `expected_advance` のあるケースは、そのフェーズに展開される
 
-この crate が一致しないケースは、どれも実験の層の物 (意味の検査、`progressive` の進行条件) で、[`tests/conformance.rs`](tests/conformance.rs) の `KNOWN_MISMATCHES` に 1 件ずつ並べてある。並べたケースが一致するようになったときと、どの面も読まない形のケースがあるときも、テストは失敗する。
+この crate が一致しないケースは、[`tests/conformance.rs`](tests/conformance.rs) の `KNOWN_MISMATCHES` に並べる決まりで、今は空である。並べたケースが一致するようになったときと、どの面も読まない形のケースがあるときも、テストは失敗する。
 
 読んでいない物:
 
@@ -73,10 +73,22 @@ disjointness 検査)。サードパーティの crate は本 trait を実装し�
   フェーズを生成。段階ごとの `sessions = {v}` と、各フェーズの後に前の
   フェーズの写しを入れる `interleave <Label> [no_trailing]` に対応。
   `interleave` が複数あるときの `no_trailing` は、言語仕様の定義のとおり
-  最後の行の指定が全体に効く。contingency-dsl-py は行ごとに効かせる)、
+  最後の行の指定が全体に効く。contingency-dsl-py は行ごとに効かせる。
+  `advance when manual | criterion(...) | all(...) | any(...)` は、その
+  ブロックから作る各フェーズが `Phase::advance` に持つ。schema に欄が無いので
+  JSON には書かない)、
   `experiment <Label>:` paper ブロック (単一スケジュール／
   phase-sequence body、experiment 単位の注釈オーバーライド対応)、
   `use <Label>` フェーズ参照の解決、digit-form label
+- **Experiment の検査** — ラベルの重複、未定義の参照、`steps` とプレースホルダー、
+  `sessions` と `stable`、`advance when`。入力を最後まで読んでから、言語仕様の
+  コードの `SemanticError` を返すので、`ParseError` が先に出る。`shaping` と
+  スケジュール自体の検査は、読みながら行う。`metric` は、仕様の名前と
+  contingency-dsl-py が登録している名前 (`accuracy`、`avoidance_rate`、`iri`、
+  `irt`、`latency`、`rate`、`reinforcers`、`sessions`) を受け取る。
+  contingency-dsl-py は、これらの問題の多くを `ParseError` にする。また、
+  比較演算子・window の単位・引数のどれかが無い `criterion(...)` を受理するが、
+  この crate は拒否する
 - **Composed** — autoshape、omission、two-process-theory、
   conditioned-suppression、pit
 - **Analyzer** — `let` 束縛を schedule ツリー全体および `SecondOrder`

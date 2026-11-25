@@ -98,9 +98,15 @@ fn tokenize_inner(source: &str, block: bool) -> Result<Vec<Token>> {
                 break;
             }
 
-            if block && ch == '>' && col + 1 < line.len() && line[col + 1] == '=' {
-                tokens.push(Token::new(TokenType::Gte, ">=", line_num, col + 1));
-                col += 2;
+            if block && (ch == '>' || ch == '<') {
+                let (ty, text) = match (ch, line.get(col + 1)) {
+                    ('>', Some('=')) => (TokenType::Gte, ">="),
+                    ('<', Some('=')) => (TokenType::Lte, "<="),
+                    ('>', _) => (TokenType::Gt, ">"),
+                    _ => (TokenType::Lt, "<"),
+                };
+                tokens.push(Token::new(ty, text, line_num, col + 1));
+                col += text.len();
                 continue;
             }
 

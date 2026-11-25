@@ -49,6 +49,67 @@ pub enum Criterion {
     PerformanceCriterion(PerformanceCriterion),
 }
 
+// --- Advance condition of a progressive block ---
+
+/// `advance when ...`: what lets a subject go from one step to the next.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdvanceCondition {
+    /// The experimenter decides; nothing is evaluated.
+    Manual,
+    Criterion(AdvanceCriterion),
+    All(Vec<AdvanceCriterion>),
+    Any(Vec<AdvanceCriterion>),
+}
+
+/// `criterion(metric=..., threshold=..., window=...[, consecutive=...])`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvanceCriterion {
+    pub metric: String,
+    pub comparison: Comparison,
+    pub threshold: f64,
+    pub window: i64,
+    pub window_unit: WindowUnit,
+    pub consecutive: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    Ge,
+    Le,
+    Gt,
+    Lt,
+    Eq,
+}
+
+impl Comparison {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Comparison::Ge => ">=",
+            Comparison::Le => "<=",
+            Comparison::Gt => ">",
+            Comparison::Lt => "<",
+            Comparison::Eq => "=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowUnit {
+    Sessions,
+    Blocks,
+    Trials,
+}
+
+impl WindowUnit {
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowUnit::Sessions => "sessions",
+            WindowUnit::Blocks => "blocks",
+            WindowUnit::Trials => "trials",
+        }
+    }
+}
+
 // --- Phase schedule slots ---
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +133,9 @@ pub struct Phase {
     pub schedule: PhaseSchedule,
     pub criterion: Criterion,
     pub annotations: Vec<Annotation>,
+    /// The condition the `progressive` block that generated this phase
+    /// declares. Not serialized: the `Phase` schema has no field for it.
+    pub advance: Option<AdvanceCondition>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

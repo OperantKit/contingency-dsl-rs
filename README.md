@@ -63,13 +63,11 @@ and checks seven channels. A case that does not match fails the tests:
   object are rejected with one of the listed errors (the parser stops at the
   first error, so the rest of a list is not compared), and fixtures with
   `expected_phase_count` / `expected_labels` / `expected_sessions_per_phase` /
-  `expected_clone_annotations` expand to those phases
+  `expected_clone_annotations` / `expected_advance` expand to those phases
 
-The cases this crate does not match, all in the experiment layer (its
-semantic checks and the advance condition of `progressive`), are named one by
-one in `KNOWN_MISMATCHES` in [`tests/conformance.rs`](tests/conformance.rs). The
-tests also fail when a listed case matches, and when a case is of a form no
-channel reads.
+A case this crate does not match has to be named in `KNOWN_MISMATCHES` in
+[`tests/conformance.rs`](tests/conformance.rs), which is empty. The tests also
+fail when a listed case matches, and when a case is of a form no channel reads.
 
 Not read:
 
@@ -111,10 +109,23 @@ Exercised fixture categories:
   them (with several `interleave` lines, `no_trailing` on the last one
   holds for all, as the language specification defines;
   contingency-dsl-py applies it line by line);
+  `advance when manual | criterion(...) | all(...) | any(...)`, which every
+  phase the block generates carries as `Phase::advance` (not written to JSON:
+  the schema has no field for it);
   `experiment <Label>:` paper blocks (single-schedule or phase-
   sequence body, with per-experiment annotation overrides); `use
   <Label>` phase-reference resolution; digit-form phase and experiment
   labels
+- **Experiment checks** — duplicate labels, undefined references, `steps` and
+  placeholders, `sessions` and `stable`, and `advance when`. They give a
+  `SemanticError` with the code of the language specification once the whole
+  source is read, so a `ParseError` comes first; `shaping` and the schedules
+  themselves are checked as they are read. `metric` takes the names of the
+  specification and those contingency-dsl-py registers (`accuracy`,
+  `avoidance_rate`, `iri`, `irt`, `latency`, `rate`, `reinforcers`,
+  `sessions`). contingency-dsl-py gives a `ParseError` for most of these
+  problems, and takes a `criterion(...)` without a comparison operator, a
+  window unit or one of its arguments, which this crate rejects
 - **Composed** — autoshape, omission, two-process-theory,
   conditioned-suppression, pit (phase-wrapped respondent / compound
   procedures)
