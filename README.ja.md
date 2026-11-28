@@ -96,8 +96,9 @@ disjointness 検査)。サードパーティの crate は本 trait を実装し�
   `simplify_algebra` は、オペラントの理論の書き換え規則 (単位元・零元、
   入れ子の複合スケジュールの平坦化、`Repeat` の展開) を当てる。構文解析は
   簡約しない。キーワード引数のある複合スケジュールは平坦化も縮約もせず、
-  Chain の CRF は先頭のものだけを落とす。contingency-dsl-py の `analyze` は
-  これらも書き換えるので、そこでは結果が異なることがある
+  Chain の CRF のリンクは落とさない (CRF のリンクは 1 反応を要するので、
+  `Chain` には単位元が無い)。contingency-dsl-py の `analyze` はキーワード
+  引数のある複合スケジュールも書き換えるので、そこでは結果が異なることがある
 - **Representations** — `to_ttau` は Interval / Time のアトミックスケジュールを
   T-τ のパラメータに変換し、`from_ttau` は元に戻す (τ < T なら limited hold が
   付く)。どちらも注釈を保つ。`approximate_ttau` は Ratio のスケジュールを、

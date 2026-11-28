@@ -135,9 +135,10 @@ Exercised fixture categories:
   `simplify_algebra`, which applies the rewrite rules of the operant theory
   (identity and annihilator elements, flattening of nested compounds,
   `Repeat` expansion). Parsing never simplifies. Compounds with keyword
-  arguments are not flattened or collapsed, and of the CRF links of a Chain
-  only leading ones are dropped. contingency-dsl-py's `analyze` also
-  rewrites these, so the two can differ there
+  arguments are not flattened or collapsed, and a CRF link of a Chain is
+  kept (a CRF link costs one response, so `Chain` has no identity element).
+  contingency-dsl-py's `analyze` also rewrites compounds with keyword
+  arguments, so the two can differ there
 - **Representations** — `to_ttau` converts an atomic Interval / Time
   schedule to the T-τ parameters, and `from_ttau` back (with a limited hold
   when τ < T); both keep annotations. `approximate_ttau` turns a Ratio

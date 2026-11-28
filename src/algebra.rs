@@ -5,11 +5,13 @@
 //! |---|---|
 //! | R1, R2 | `Alt(S, EXT)`, `Alt(EXT, S)` to `S` |
 //! | R3, R4 | `Conj(S, CRF)`, `Conj(CRF, S)` to `S` |
-//! | R5 | `Chain(CRF, S)` to `S` |
 //! | R6, R7 | `Conj(S, EXT)`, `Conj(EXT, S)` to `EXT` |
 //! | R8, R9 | `Alt(S, CRF)`, `Alt(CRF, S)` to `CRF` |
 //! | R10 | `Repeat(1, S)` to `S` (`Repeat(n, S)` to `Tand(S, ..., S)`) |
 //! | R13–R17, Theorem 2 | a nested compound of the same combinator is flattened |
+//!
+//! `Chain` has no identity element (Theorem 3): a CRF link costs one response
+//! before the stimulus change, so it is never dropped.
 //!
 //! The order of components is kept, so `Conc(A, B)` and `Conc(B, A)` stay
 //! two expressions (Theorem 1 is for the caller to apply). Parsing never
@@ -27,8 +29,7 @@ use crate::parser::expand_bindings;
 ///
 /// A compound with keyword arguments (`COD`, `BO`, `PUNISH`, ...) is neither
 /// flattened nor collapsed, because the rules are stated without arguments;
-/// its components are still simplified. Only a *leading* CRF is dropped from
-/// a Chain: `Chain(S, CRF)` has no rule.
+/// its components are still simplified. A CRF link of a Chain is kept.
 ///
 /// `Repeat(n, S)` becomes `n` copies of `S`, so the result grows with `n`.
 pub fn simplify_algebra(program: Program) -> Program {
@@ -91,7 +92,6 @@ fn rewrite_compound(mut c: Compound) -> ScheduleExpr {
     match c.combinator {
         Combinator::Alt => collapse(c, SpecialKind::Ext, SpecialKind::Crf),
         Combinator::Conj => collapse(c, SpecialKind::Crf, SpecialKind::Ext),
-        Combinator::Chain => drop_leading_crf(c),
         _ => ScheduleExpr::Compound(c),
     }
 }
@@ -136,18 +136,6 @@ fn collapse(mut c: Compound, identity: SpecialKind, annihilator: SpecialKind) ->
     if c.components.is_empty() {
         return special(identity);
     }
-    unwrap_single(c)
-}
-
-fn drop_leading_crf(mut c: Compound) -> ScheduleExpr {
-    let leading = c
-        .components
-        .iter()
-        .take_while(|x| is_special(x, SpecialKind::Crf))
-        .count();
-    // `Chain(CRF, CRF)` is `Chain(CRF, S)` with `S = CRF`: the last link stays.
-    let droppable = leading.min(c.components.len().saturating_sub(1));
-    c.components.drain(..droppable);
     unwrap_single(c)
 }
 

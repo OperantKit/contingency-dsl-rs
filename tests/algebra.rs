@@ -34,13 +34,24 @@ fn assert_unchanged(source: &str) {
     assert_simplifies(source, source);
 }
 
+/// A CRF link costs one response before the stimulus change: with one
+/// response per second, FR 5 reinforces responses 5 and 10, and
+/// `Chain(CRF, FR5)` and `Chain(FR5, CRF)` reinforce responses 6 and 12.
 #[test]
-fn only_a_leading_crf_leaves_a_chain() {
-    assert_unchanged("Chain(FR5, CRF)");
-    assert_unchanged("Chain(FR5, CRF, FI30s)");
-    assert_simplifies("Chain(CRF, CRF, FI30s)", "FI30s");
-    assert_simplifies("Chain(CRF, FR5, CRF)", "Chain(FR5, CRF)");
-    assert_simplifies("Chain(CRF, CRF)", "CRF");
+fn a_crf_link_stays_in_a_chain() {
+    for source in [
+        "Chain(CRF, FR5)",
+        "Chain(CRF, FI60s)",
+        "Chain(FR5, CRF)",
+        "Chain(FR5, CRF, FI30s)",
+        "Chain(CRF, CRF, FI30s)",
+        "Chain(CRF, FR5, CRF)",
+        "Chain(CRF, CRF)",
+    ] {
+        assert_unchanged(source);
+    }
+    // Flattening still applies around a CRF link (Theorem 2).
+    assert_simplifies("Chain(CRF, Chain(FR5, FI30s))", "Chain(CRF, FR5, FI30s)");
 }
 
 #[test]
@@ -97,7 +108,7 @@ fn a_rewrite_can_expose_another_one() {
     assert_simplifies("Alt(FR5, Conj(Alt(FR6, FR7), CRF))", "Alt(FR5, FR6, FR7)");
     assert_simplifies("Conj(FR5, Alt(EXT, EXT))", "EXT");
     assert_simplifies(
-        "Tand(FR5, Chain(CRF, Tand(FR6, FR7)))",
+        "Tand(FR5, Alt(EXT, Tand(FR6, FR7)))",
         "Tand(FR5, FR6, FR7)",
     );
 }
