@@ -4,7 +4,7 @@
 
 [contingency-dsl](https://github.com/OperantKit/contingency-dsl) の Rust のリファレンスパーサ。文字列を読み、構文木を返す。Python 版 ([contingency-dsl-py](https://github.com/OperantKit/contingency-dsl-py)) と同じ文法を読む、もう 1 つのリファレンスパーサである。どちらも contingency-dsl の適合テスト (conformance tests) に合格することで同じ言語とみなす。
 
-実行時に依存する外部の crate は無い。中核のアノテーション拡張 6 種を同梱する。
+実行時に依存する外部の crate は無い。中核のアノテーション拡張 7 種を同梱する。
 
 ## アノテーション拡張
 
