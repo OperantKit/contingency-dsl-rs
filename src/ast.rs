@@ -298,6 +298,35 @@ pub struct IdentifierRef {
     pub name: String,
 }
 
+/// `import Name from "source"` at the head of a file.
+///
+/// Declares that the text uses names a module defines. `source` says where the
+/// module is; it is kept as written, and nothing is loaded from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub name: String,
+    pub source: Option<String>,
+}
+
+/// A schedule an imported module defines: `Module.Name(args, key=value)`.
+///
+/// The text can be read without the module, so the arguments are kept as
+/// written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionCall {
+    pub module: String,
+    pub name: String,
+    pub args: Vec<ExtensionValue>,
+    pub params: BTreeMap<String, ExtensionValue>,
+}
+
+/// An argument of an [`ExtensionCall`]: a plain value or a schedule.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtensionValue {
+    Plain(AnnotationValue),
+    Schedule(Box<ScheduleExpr>),
+}
+
 /// Operant-layer expression union.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScheduleExpr {
@@ -314,6 +343,8 @@ pub enum ScheduleExpr {
     TrialBased(TrialBased),
     AdjustingSchedule(AdjustingSchedule),
     InterlockingSchedule(InterlockingSchedule),
+    /// A schedule defined by an imported module.
+    ExtensionCall(ExtensionCall),
     /// Respondent primitive resolved by the Tier A respondent parser.
     Respondent(Box<RespondentExpr>),
     /// Placeholder for extension-resolved respondent primitives.
@@ -542,6 +573,7 @@ pub struct Program {
     pub param_decls: Vec<ParamDecl>,
     pub bindings: Vec<Binding>,
     pub schedule: ProgramSchedule,
+    pub imports: Vec<Import>,
 }
 
 /// Top-level schedule: operant expression, respondent expression, or empty.

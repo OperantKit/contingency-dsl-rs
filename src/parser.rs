@@ -26,7 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::{
     AdjustingSchedule, AnnotatedSchedule, Annotation, AnnotationValue, Atomic, AversiveKind,
     AversiveParam, AversiveSchedule, Binding, CombinatorParamValue, Compound, CompoundParam,
-    DirRef, DirectionalCOD, DirectionalEntry, IdentifierRef, InterlockingSchedule, JsonValue,
+    DirRef, DirectionalCOD, DirectionalEntry, ExtensionCall, ExtensionValue, IdentifierRef, Import,
+    InterlockingSchedule, JsonValue,
     LimitedHold, Modifier, ModifierKind, NumericPayload, ParamDecl, Program, ProgramSchedule,
     PunishParam, ResponseCost, ResponseCostWrapped, ScheduleExpr, ScheduleType, SecondOrder,
     SecondOrderSlot, Special, SpecialKind, Timeout, TimeoutWrapped, TrialBased, TrialParam,
@@ -103,11 +104,13 @@ pub struct Parser {
     /// The first problem the checks of the experiment layer found. It is
     /// reported when the whole source is read, after any syntax error.
     problem: Option<DslError>,
+    /// The names the file imports.
+    imports: BTreeSet<String>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, warnings: Vec::new(), problem: None }
+        Self { tokens, pos: 0, warnings: Vec::new(), problem: None, imports: BTreeSet::new() }
     }
 
     /// Keep `problem` for when the whole source is read.
@@ -184,6 +187,7 @@ impl Parser {
 
     fn parse_top_level(&mut self) -> Result<TopLevel> {
         self.skip_newlines();
+        let imports = self.parse_imports()?;
         let mut program_annotations: Vec<Annotation> = Vec::new();
         while self.at(TokenType::At) {
             program_annotations.push(self.parse_annotation()?);
@@ -194,15 +198,136 @@ impl Parser {
             TokenType::Shaping,
             TokenType::Progressive,
         ]) {
-            let seq = self.parse_phase_sequence(program_annotations)?;
+            let mut seq = self.parse_phase_sequence(program_annotations)?;
+            seq.imports = imports;
             return Ok(TopLevel::PhaseSequence(seq));
         }
         if self.at(TokenType::Experiment) {
-            let paper = self.parse_paper(program_annotations)?;
+            let mut paper = self.parse_paper(program_annotations)?;
+            paper.imports = imports;
             return Ok(TopLevel::Paper(paper));
         }
-        let p = self.parse_program_body(program_annotations)?;
+        let mut p = self.parse_program_body(program_annotations)?;
+        p.imports = imports;
         Ok(TopLevel::Program(p))
+    }
+
+    /// `import_decl*` where
+    /// `import_decl ::= "import" module_name ("from" string_literal)?`.
+    ///
+    /// `import` and `from` are not reserved: they are read as keywords only
+    /// here, before anything else in the file.
+    fn parse_imports(&mut self) -> Result<Vec<Import>> {
+        let mut imports = Vec::new();
+        while self.at_word("import") && self.peek_at(1).is_some_and(is_word) {
+            self.advance();
+            let name = self.advance();
+            let refuse = |message: String| Err(DslError::semantic(message, name.span()));
+            if name.ty != TokenType::Identifier || is_standard_name(&name.value) {
+                return refuse(format!(
+                    "IMPORT_RESERVED_NAME: '{}' is a name of the standard language and cannot name a module",
+                    name.value
+                ));
+            }
+            if !self.imports.insert(name.value.clone()) {
+                return refuse(format!("DUPLICATE_IMPORT: '{}' is already imported", name.value));
+            }
+            let mut source = None;
+            if self.at_word("from")
+                && self.peek_at(1).is_some_and(|t| t.ty == TokenType::StringLiteral)
+            {
+                self.advance();
+                let text = self.advance().value;
+                if text.trim().is_empty() {
+                    return refuse(format!(
+                        "IMPORT_EMPTY_SOURCE: the source of '{}' is empty",
+                        name.value
+                    ));
+                }
+                source = Some(text);
+            }
+            imports.push(Import { name: name.value, source });
+            self.skip_newlines();
+        }
+        Ok(imports)
+    }
+
+    fn at_word(&self, word: &str) -> bool {
+        self.at(TokenType::Identifier) && self.peek().value == word
+    }
+
+    fn dot_follows(&self) -> bool {
+        self.peek_at(1).is_some_and(|t| t.ty == TokenType::Dot)
+    }
+
+    /// Read `Module.name`, whose module must be imported.
+    fn parse_module_member(&mut self) -> Result<(String, String)> {
+        let module = self.advance();
+        if !self.imports.contains(&module.value) {
+            return Err(DslError::semantic(
+                format!(
+                    "UNDECLARED_IMPORT: '{0}' is not imported (write 'import {0}' at the top of the file)",
+                    module.value
+                ),
+                module.span(),
+            ));
+        }
+        self.advance(); // .
+        let name = self.expect(TokenType::Identifier, "name after a module")?;
+        Ok((module.value, name.value))
+    }
+
+    /// `extension_call ::= module_name "." ident "(" extension_args? ")"`.
+    fn parse_extension_call(&mut self) -> Result<ScheduleExpr> {
+        let (module, name) = self.parse_module_member()?;
+        self.expect(TokenType::LParen, "after an imported schedule")?;
+        let mut args = Vec::new();
+        let mut params = BTreeMap::new();
+        while !self.at(TokenType::RParen) {
+            if !args.is_empty() || !params.is_empty() {
+                self.expect(TokenType::Comma, "imported schedule arguments")?;
+            }
+            let key = self.peek().clone();
+            let named = is_word(&key)
+                && self.peek_at(1).is_some_and(|t| t.ty == TokenType::Equals);
+            if named {
+                self.advance();
+                self.advance(); // =
+                let value = self.parse_extension_value()?;
+                if params.insert(key.value.clone(), value).is_some() {
+                    return Err(DslError::parse(
+                        format!("argument '{}' of {module}.{name} is given twice", key.value),
+                        key.span(),
+                    ));
+                }
+            } else if !params.is_empty() {
+                return Err(DslError::parse(
+                    format!("a positional argument of {module}.{name} follows a named one"),
+                    key.span(),
+                ));
+            } else {
+                args.push(self.parse_extension_value()?);
+            }
+        }
+        self.advance(); // )
+        Ok(ScheduleExpr::ExtensionCall(ExtensionCall { module, name, args, params }))
+    }
+
+    /// A plain value, or a schedule.
+    fn parse_extension_value(&mut self) -> Result<ExtensionValue> {
+        let plain = self.at_any(&[
+            TokenType::Number,
+            TokenType::Minus,
+            TokenType::StringLiteral,
+            TokenType::LBracket,
+            TokenType::DistributionName,
+        ]) || self.at_word("true")
+            || self.at_word("false");
+        Ok(if plain {
+            ExtensionValue::Plain(self.parse_annotation_value()?)
+        } else {
+            ExtensionValue::Schedule(Box::new(self.parse_schedule()?))
+        })
     }
 
     fn parse_paper(
@@ -237,6 +362,7 @@ impl Parser {
             shared_annotations,
             program_annotations: Vec::new(),
             extra: None,
+            imports: Vec::new(),
         })
     }
 
@@ -442,6 +568,7 @@ impl Parser {
             param_decls,
             bindings,
             schedule: ProgramSchedule::Operant(schedule),
+            imports: Vec::new(),
         })
     }
 
@@ -465,6 +592,7 @@ impl Parser {
             phases,
             program_annotations,
             warnings: std::mem::take(&mut self.warnings),
+            imports: Vec::new(),
         })
     }
 
@@ -611,7 +739,7 @@ impl Parser {
             Ok(criteria) => criteria,
             Err(problem) => {
                 self.note(problem);
-                return match parse_schedule_template(steps.substitute(&template, 0)) {
+                return match parse_schedule_template(steps.substitute(&template, 0), &self.imports) {
                     Err(e) if e.kind != DslErrorKind::Semantic => Err(e),
                     _ => Ok(ProgressiveBlock::default()),
                 };
@@ -630,7 +758,7 @@ impl Parser {
                 Ok(crate::experiment::Phase {
                     label: format!("{}_{}", label_tok.value, i + 1),
                     schedule: crate::experiment::PhaseSchedule::Operant(
-                        parse_schedule_template(steps.substitute(&template, i))?,
+                        parse_schedule_template(steps.substitute(&template, i), &self.imports)?,
                     ),
                     criterion,
                     annotations: Vec::new(),
@@ -1016,6 +1144,10 @@ impl Parser {
         self.expect(TokenType::At, "@")?;
         let key_tok = self.peek().clone();
         let keyword = match key_tok.ty {
+            TokenType::Identifier if self.dot_follows() => {
+                let (module, name) = self.parse_module_member()?;
+                format!("{module}.{name}")
+            }
             TokenType::Identifier
             | TokenType::Lh
             | TokenType::Rd
@@ -1691,6 +1823,9 @@ impl Parser {
                     {
                         return Ok(expr);
                     }
+                }
+                if self.dot_follows() {
+                    return self.parse_extension_call();
                 }
                 let tok = self.advance();
                 if self.at(TokenType::LParen) {
@@ -3900,6 +4035,13 @@ fn collect_idents(expr: &ScheduleExpr, out: &mut Vec<String>) {
         ScheduleExpr::TimeoutWrapped(tw) => collect_idents(&tw.inner, out),
         ScheduleExpr::ResponseCostWrapped(rw) => collect_idents(&rw.inner, out),
         ScheduleExpr::Annotated(boxed) => collect_idents(&boxed.expr, out),
+        ScheduleExpr::ExtensionCall(call) => {
+            for value in call.args.iter().chain(call.params.values()) {
+                if let ExtensionValue::Schedule(inner) = value {
+                    collect_idents(inner, out);
+                }
+            }
+        }
         ScheduleExpr::SecondOrder(so) => {
             collect_slot_idents(&so.overall, out);
             collect_slot_idents(&so.unit, out);
@@ -5194,6 +5336,7 @@ pub fn expand_bindings(program: Program) -> Program {
         param_decls: program.param_decls,
         bindings: Vec::new(),
         schedule,
+        imports: program.imports,
     }
 }
 
@@ -5244,6 +5387,14 @@ fn expand_schedule(
             tw.inner = Box::new(expand_schedule(*tw.inner, env, visiting));
             ScheduleExpr::TimeoutWrapped(tw)
         }
+        ScheduleExpr::ExtensionCall(mut call) => {
+            for value in call.args.iter_mut().chain(call.params.values_mut()) {
+                if let ExtensionValue::Schedule(inner) = value {
+                    **inner = expand_schedule((**inner).clone(), env, visiting);
+                }
+            }
+            ScheduleExpr::ExtensionCall(call)
+        }
         ScheduleExpr::ResponseCostWrapped(mut rw) => {
             rw.inner = Box::new(expand_schedule(*rw.inner, env, visiting));
             ScheduleExpr::ResponseCostWrapped(rw)
@@ -5282,10 +5433,14 @@ struct ProgressiveBlock {
 
 /// The schedule of one generated phase. Annotations can follow the schedule
 /// on lines of their own.
-fn parse_schedule_template(mut tokens: Vec<Token>) -> Result<ScheduleExpr> {
+fn parse_schedule_template(
+    mut tokens: Vec<Token>,
+    imports: &BTreeSet<String>,
+) -> Result<ScheduleExpr> {
     let (line, col) = tokens.last().map_or((1, 1), |t| (t.line, t.col));
     tokens.push(Token::new(TokenType::Eof, "", line, col));
     let mut sub = Parser::new(tokens);
+    sub.imports = imports.clone();
     let schedule = sub.parse_schedule()?;
     sub.skip_newlines();
     let mut trailing = Vec::new();
@@ -5389,6 +5544,27 @@ fn aversive_seconds_value(n: &NumericPayload) -> f64 {
         _ => 1.0,
     };
     n.value * factor
+}
+
+/// Whether the token is spelled like an identifier, whatever its type.
+fn is_word(tok: &Token) -> bool {
+    let mut chars = tok.value.chars();
+    tok.ty != TokenType::StringLiteral
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A name of the standard language that the lexer reads as an identifier.
+fn is_standard_name(name: &str) -> bool {
+    LOWERCASE_RESERVED.contains(&name)
+        || crate::respondent_parser::is_respondent_primitive(name)
+        || aversive_kind(name).is_some()
+        || matches!(
+            name,
+            "Pctl" | "MTS" | "GoNoGo" | "Adj" | "Adjusting" | "Interlock" | "Interlocking"
+                | "Lag" | "TO" | "Timeout" | "ResponseCost" | "Interp" | "Interpolate"
+                | "Overlay" | "phase" | "progressive" | "shaping" | "experiment"
+        )
 }
 
 fn aversive_kind(name: &str) -> Option<AversiveKind> {

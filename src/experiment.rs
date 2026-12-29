@@ -5,7 +5,7 @@
 //! and phase-local annotations. AST shapes mirror
 //! `contingency-dsl/schema/experiment/` JSON schemas.
 
-use crate::ast::{Annotation, JsonValue, RespondentExpr, ScheduleExpr};
+use crate::ast::{Annotation, Import, JsonValue, RespondentExpr, ScheduleExpr};
 
 // --- Stopping criteria ---
 
@@ -145,6 +145,7 @@ pub struct PhaseSequence {
     /// Parse-time diagnostic codes attached to the sequence (e.g.
     /// `ADVANCE_SINGLE_STEP`). Not serialized.
     pub warnings: Vec<String>,
+    pub imports: Vec<Import>,
 }
 
 // --- Paper & Experiment ---
@@ -164,4 +165,5 @@ pub struct Paper {
     /// Raw payload preserved for fields not yet explicitly modeled (e.g.
     /// cross-experiment references).
     pub extra: Option<JsonValue>,
+    pub imports: Vec<Import>,
 }

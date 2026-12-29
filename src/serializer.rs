@@ -10,7 +10,7 @@ use crate::ast::{
     AdjustingSchedule, AnnotatedRespondent, AnnotatedSchedule, Annotation, AnnotationValue,
     Atomic, AversiveSchedule, Binding, CombinatorParamValue, Compound, CompoundParam,
     Contingency, CsArg, CsArgKind, CsOnly, DirRef, DirectionalCOD, DirectionalEntry, Duration,
-    ExplicitlyUnpaired, Extinction, IdentifierRef, InterlockingSchedule, JsonValue, LimitedHold,
+    ExplicitlyUnpaired, ExtensionCall, ExtensionValue, Extinction, IdentifierRef, Import, InterlockingSchedule, JsonValue, LimitedHold,
     Modifier, NumericPayload, PairBackward, PairForwardDelay, PairForwardTrace,
     PairSimultaneous, ParamDecl, Program, ProgramSchedule, PunishParam, RespondentCompound,
     RespondentDifferential, RespondentExpr, RespondentExtensionCall, RespondentIti,
@@ -83,6 +83,7 @@ pub fn program_to_json(program: &Program) -> JsonValue {
     if let Some(anns) = hoisted {
         map.insert("annotations".into(), JsonValue::Array(anns));
     }
+    insert_imports(&mut map, &program.imports);
     JsonValue::Object(map)
 }
 
@@ -98,6 +99,7 @@ pub fn phase_sequence_to_json(seq: &PhaseSequence) -> JsonValue {
         "phases".into(),
         JsonValue::Array(seq.phases.iter().map(phase_to_json).collect()),
     );
+    insert_imports(&mut m, &seq.imports);
     JsonValue::Object(m)
 }
 
@@ -112,6 +114,7 @@ pub fn paper_to_json(paper: &Paper) -> JsonValue {
         "experiments".into(),
         JsonValue::Array(paper.experiments.iter().map(experiment_to_json).collect()),
     );
+    insert_imports(&mut m, &paper.imports);
     JsonValue::Object(m)
 }
 
@@ -284,6 +287,7 @@ pub fn expr_to_json(expr: &ScheduleExpr) -> JsonValue {
         ScheduleExpr::TrialBased(tb) => trial_based_to_json(tb),
         ScheduleExpr::AdjustingSchedule(adj) => adjusting_to_json(adj),
         ScheduleExpr::InterlockingSchedule(il) => interlocking_to_json(il),
+        ScheduleExpr::ExtensionCall(call) => extension_call_to_json(call),
         ScheduleExpr::Respondent(r) => respondent_to_json(r),
         ScheduleExpr::RespondentExtension(rx) => respondent_extension_to_json(rx),
         ScheduleExpr::Annotated(boxed) => annotated_schedule_to_json(boxed),
@@ -482,6 +486,40 @@ fn second_order_slot_to_json(slot: &crate::ast::SecondOrderSlot) -> JsonValue {
     }
 }
 
+/// Add `imports` when there are any; a file without them has no field.
+fn insert_imports(map: &mut BTreeMap<String, JsonValue>, imports: &[Import]) {
+    if imports.is_empty() {
+        return;
+    }
+    let list = imports.iter().map(|i| {
+        let mut m = BTreeMap::new();
+        m.insert("type".into(), JsonValue::String("Import".into()));
+        m.insert("name".into(), JsonValue::String(i.name.clone()));
+        if let Some(source) = &i.source {
+            m.insert("source".into(), JsonValue::String(source.clone()));
+        }
+        JsonValue::Object(m)
+    });
+    map.insert("imports".into(), JsonValue::Array(list.collect()));
+}
+
+fn extension_call_to_json(call: &ExtensionCall) -> JsonValue {
+    let value = |v: &ExtensionValue| match v {
+        ExtensionValue::Plain(plain) => annotation_value_to_json(plain),
+        ExtensionValue::Schedule(expr) => expr_to_json(expr),
+    };
+    let mut m = BTreeMap::new();
+    m.insert("type".into(), JsonValue::String("ExtensionCall".into()));
+    m.insert("module".into(), JsonValue::String(call.module.clone()));
+    m.insert("name".into(), JsonValue::String(call.name.clone()));
+    m.insert("args".into(), JsonValue::Array(call.args.iter().map(value).collect()));
+    m.insert(
+        "params".into(),
+        JsonValue::Object(call.params.iter().map(|(k, v)| (k.clone(), value(v))).collect()),
+    );
+    JsonValue::Object(m)
+}
+
 fn identifier_ref_to_json(r: &IdentifierRef) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("type".into(), JsonValue::String("IdentifierRef".into()));
@@ -636,6 +674,7 @@ fn annotated_schedule_to_json(a: &AnnotatedSchedule) -> JsonValue {
             | ScheduleExpr::TrialBased(_)
             | ScheduleExpr::TimeoutWrapped(_)
             | ScheduleExpr::ResponseCostWrapped(_)
+            | ScheduleExpr::ExtensionCall(_)
     );
     if is_leaf {
         if let JsonValue::Object(map) = &mut inner {
