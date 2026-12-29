@@ -22,8 +22,8 @@ pub mod tokens;
 
 pub use algebra::simplify_algebra;
 pub use annotations::{
-    ApparatusExtension, ComposedExtension, MeasurementExtension, StimulusExtension,
-    SubjectsExtension, TemporalExtension,
+    ApparatusExtension, ComposedExtension, ContextExtension, MeasurementExtension,
+    StimulusExtension, SubjectsExtension, TemporalExtension,
 };
 pub use errors::{DslError, DslErrorKind, Result, SourceSpan};
 pub use extensions::{

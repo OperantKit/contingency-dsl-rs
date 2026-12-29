@@ -8,6 +8,7 @@
 
 pub mod apparatus;
 pub mod composed;
+pub mod context;
 pub mod measurement;
 pub mod stimulus;
 pub mod subjects;
@@ -17,6 +18,7 @@ pub(crate) mod util;
 
 pub use apparatus::ApparatusExtension;
 pub use composed::ComposedExtension;
+pub use context::ContextExtension;
 pub use measurement::MeasurementExtension;
 pub use stimulus::StimulusExtension;
 pub use subjects::SubjectsExtension;

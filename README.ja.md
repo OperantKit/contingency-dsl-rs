@@ -8,9 +8,9 @@
 
 ## アノテーション拡張
 
-6 種のコア annotator (`stimulus`, `temporal`, `subjects`, `apparatus`,
-`composed`, `measurement`) は `contingency_dsl::annotations` 配下に
-同梱されている。contingency-dsl-py と同じ 6 種である:
+7 種のコア annotator (`stimulus`, `temporal`, `subjects`, `apparatus`,
+`composed`, `context`, `measurement`) は `contingency_dsl::annotations` 配下に
+同梱されている。contingency-dsl-py と同じ 7 種である:
 
 ```rust
 use contingency_dsl::annotations::{StimulusExtension, MeasurementExtension};
@@ -27,6 +27,10 @@ let registry = ExtensionRegistry::build(vec![
 (Kahn 法による `requires()` トポロジカルソート、キーワード
 disjointness 検査)。サードパーティの crate は本 trait を実装して
 ビルトインと並列に登録できる。
+
+## import
+
+ファイルは `import Name from "source"` で始められる。そのモジュールのスケジュール `Name.Schedule(...)` は、引数を書かれたまま持つ `ScheduleExpr::ExtensionCall` になり、`@Name.keyword(...)` は注釈になる。パーサはモジュールの定義を必要とせず、出どころを読み込まない。
 
 ## 適合テスト
 
