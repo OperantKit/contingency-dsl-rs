@@ -85,7 +85,7 @@ pub struct StimulusExtension;
 impl StimulusExtension {
     pub const NAME: &'static str = "stimulus-ext";
     pub const VERSION: &'static str = "0.1.0";
-    pub const KEYWORDS: &'static [&'static str] = &["reinforcer", "sd", "operandum", "brief"];
+    pub const KEYWORDS: &'static [&'static str] = &["reinforcer", "sd", "operandum", "brief", "signal"];
 }
 
 impl AnnotationExtension for StimulusExtension {
@@ -100,7 +100,7 @@ impl AnnotationExtension for StimulusExtension {
     }
 
     fn validate(&self, annotations: &[Annotation]) -> Vec<String> {
-        let mut diagnostics: Vec<String> = Vec::new();
+        let mut diagnostics = crate::annotations::rules::validate(annotations);
         let mut reinforcer_names: std::collections::BTreeSet<String> = Default::default();
         let mut backup_refs: std::collections::BTreeSet<String> = Default::default();
 

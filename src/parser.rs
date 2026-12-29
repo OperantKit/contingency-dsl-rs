@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::annotations::{category_of, CATEGORIES};
 use crate::ast::{
     AdjustingSchedule, AnnotatedSchedule, Annotation, AnnotationValue, Atomic, AversiveKind,
     AversiveParam, AversiveSchedule, Binding, CombinatorParamValue, Compound, CompoundParam,
@@ -275,6 +276,25 @@ impl Parser {
         self.advance(); // .
         let name = self.expect(TokenType::Identifier, "name after a module")?;
         Ok((module.value, name.value))
+    }
+
+    /// Read `category.name`, the full name of a standard annotation: the keyword is `name`.
+    fn parse_full_name(&mut self) -> Result<String> {
+        let category = self.advance();
+        self.advance(); // .
+        let name = self.expect(TokenType::Identifier, "name after a category")?;
+        match category_of(&name.value) {
+            Some(actual) if actual == category.value => Ok(name.value),
+            actual => Err(DslError::parse(
+                format!(
+                    "unknown annotation '@{}.{}'{}",
+                    category.value,
+                    name.value,
+                    actual.map(|a| format!(" — it is '@{a}.{}'", name.value)).unwrap_or_default()
+                ),
+                category.span(),
+            )),
+        }
     }
 
     /// `extension_call ::= module_name "." ident "(" extension_args? ")"`.
@@ -1144,6 +1164,11 @@ impl Parser {
         self.expect(TokenType::At, "@")?;
         let key_tok = self.peek().clone();
         let keyword = match key_tok.ty {
+            TokenType::Identifier
+                if self.dot_follows() && CATEGORIES.contains(&key_tok.value.as_str()) =>
+            {
+                self.parse_full_name()?
+            }
             TokenType::Identifier if self.dot_follows() => {
                 let (module, name) = self.parse_module_member()?;
                 format!("{module}.{name}")
@@ -5557,6 +5582,7 @@ fn is_word(tok: &Token) -> bool {
 /// A name of the standard language that the lexer reads as an identifier.
 fn is_standard_name(name: &str) -> bool {
     LOWERCASE_RESERVED.contains(&name)
+        || CATEGORIES.contains(&name)
         || crate::respondent_parser::is_respondent_primitive(name)
         || aversive_kind(name).is_some()
         || matches!(

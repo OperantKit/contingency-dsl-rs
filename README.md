@@ -9,14 +9,14 @@ same grammar as the Python one
 two count as the same language by passing the conformance cases of
 contingency-dsl.
 
-Zero external runtime dependencies. The seven core annotation extensions
+Zero external runtime dependencies. The eight core annotation extensions
 are included.
 
 ## Annotation extensions
 
-Seven core annotation modules ship under `contingency_dsl::annotations`
+Eight core annotation modules ship under `contingency_dsl::annotations`
 — `stimulus`, `temporal`, `subjects`, `apparatus`, `composed`,
-`context`, `measurement` — the same seven as in contingency-dsl-py:
+`context`, `design`, `measurement` — the same eight as in contingency-dsl-py:
 
 ```rust
 use contingency_dsl::annotations::{StimulusExtension, MeasurementExtension};
@@ -32,6 +32,8 @@ The `AnnotationExtension` trait plus `ExtensionRegistry` (Kahn
 topological sort over `requires()`, keyword-disjointness enforcement)
 live in [`src/extensions.rs`](src/extensions.rs). Third-party crates can
 implement the trait and compose alongside the built-ins.
+
+A standard annotation also has a full name that begins with its section of the Method. `@subjects.species("rat")` and `@species("rat")` give the same `Annotation`.
 
 ## Imports
 

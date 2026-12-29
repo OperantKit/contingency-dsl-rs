@@ -1,8 +1,9 @@
 //! `temporal-ext` annotation extension.
 //!
 //! Ported from `contingency_dsl/annotations/temporal/`. Contributes
-//! `@clock`, `@warmup`, `@algorithm`.
+//! `@clock`, `@warmup`, `@algorithm`, `@post_blackout`, `@iti`, `@random_timer`.
 
+use crate::annotations::rules;
 use crate::annotations::util::{
     coerce_duration_unit, coerce_duration_value, param, param_int, param_str, positional_str,
     repr_annotation_value,
@@ -40,7 +41,8 @@ pub struct TemporalExtension;
 impl TemporalExtension {
     pub const NAME: &'static str = "temporal-ext";
     pub const VERSION: &'static str = "0.1.0";
-    pub const KEYWORDS: &'static [&'static str] = &["clock", "warmup", "algorithm"];
+    pub const KEYWORDS: &'static [&'static str] =
+        &["clock", "warmup", "algorithm", "post_blackout", "iti", "random_timer"];
 }
 
 impl AnnotationExtension for TemporalExtension {
@@ -54,7 +56,7 @@ impl AnnotationExtension for TemporalExtension {
         Self::KEYWORDS
     }
     fn validate(&self, annotations: &[Annotation]) -> Vec<String> {
-        let mut diagnostics: Vec<String> = Vec::new();
+        let mut diagnostics = rules::validate(annotations);
         let mut clock_count = 0;
         for ann in annotations {
             match ann.keyword.as_str() {

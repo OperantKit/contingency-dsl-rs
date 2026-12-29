@@ -25,7 +25,7 @@ use contingency_dsl::ast::{
     Program, ProgramSchedule, ScheduleExpr, SecondOrder,
 };
 use contingency_dsl::{
-    parse_top_level, ApparatusExtension, ComposedExtension, DslError, ExtensionRegistry,
+    parse_top_level, ApparatusExtension, ComposedExtension, ContextExtension, DesignExtension, DslError, ExtensionRegistry,
     MeasurementExtension, StimulusExtension, SubjectsExtension, TemporalExtension, TopLevel,
 };
 use serde_json::Value as JsonV;
@@ -63,6 +63,8 @@ fn build_registry() -> ExtensionRegistry {
         Box::new(SubjectsExtension),
         Box::new(ApparatusExtension),
         Box::new(ComposedExtension),
+        Box::new(ContextExtension),
+        Box::new(DesignExtension),
         Box::new(MeasurementExtension),
     ])
     .expect("conformance registry composes")

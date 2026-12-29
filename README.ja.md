@@ -4,13 +4,13 @@
 
 [contingency-dsl](https://github.com/OperantKit/contingency-dsl) の Rust のリファレンスパーサ。文字列を読み、構文木を返す。Python 版 ([contingency-dsl-py](https://github.com/OperantKit/contingency-dsl-py)) と同じ文法を読む、もう 1 つのリファレンスパーサである。どちらも contingency-dsl の適合テスト (conformance tests) に合格することで同じ言語とみなす。
 
-実行時に依存する外部の crate は無い。中核のアノテーション拡張 7 種を同梱する。
+実行時に依存する外部の crate は無い。中核のアノテーション拡張 8 種を同梱する。
 
 ## アノテーション拡張
 
-7 種のコア annotator (`stimulus`, `temporal`, `subjects`, `apparatus`,
-`composed`, `context`, `measurement`) は `contingency_dsl::annotations` 配下に
-同梱されている。contingency-dsl-py と同じ 7 種である:
+8 種のコア annotator (`stimulus`, `temporal`, `subjects`, `apparatus`,
+`composed`, `context`, `design`, `measurement`) は `contingency_dsl::annotations` 配下に
+同梱されている。contingency-dsl-py と同じ 8 種である:
 
 ```rust
 use contingency_dsl::annotations::{StimulusExtension, MeasurementExtension};
@@ -27,6 +27,8 @@ let registry = ExtensionRegistry::build(vec![
 (Kahn 法による `requires()` トポロジカルソート、キーワード
 disjointness 検査)。サードパーティの crate は本 trait を実装して
 ビルトインと並列に登録できる。
+
+標準の注釈には、方法の節から始まる正式な名前もある。`@subjects.species("rat")` と `@species("rat")` は同じ `Annotation` になる。
 
 ## import
 

@@ -1,13 +1,14 @@
 //! `apparatus-ext` annotation extension.
 //!
 //! Ported from `contingency_dsl/annotations/apparatus/`. Contributes
-//! `@chamber`, `@interface`, `@hardware` (with alias `@hw`).
+//! `@chamber`, `@interface`, `@hardware` (with alias `@hw`), `@feeder`, `@retracted`.
 
+use crate::annotations::rules;
 use crate::annotations::util::{param, param_keys, param_str, positional_str, repr_annotation_value};
 use crate::ast::{Annotation, AnnotationValue};
 use crate::extensions::AnnotationExtension;
 
-const KEYWORDS: &[&str] = &["chamber", "interface", "hardware", "hw"];
+const KEYWORDS: &[&str] = &["chamber", "interface", "hardware", "hw", "feeder", "retracted"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChamberAnnotation {
@@ -43,7 +44,7 @@ impl AnnotationExtension for ApparatusExtension {
         KEYWORDS
     }
     fn validate(&self, annotations: &[Annotation]) -> Vec<String> {
-        let mut diag: Vec<String> = Vec::new();
+        let mut diag = rules::validate(annotations);
         let mut chamber_count = 0;
         let mut interface_count = 0;
         let mut hardware_count = 0;

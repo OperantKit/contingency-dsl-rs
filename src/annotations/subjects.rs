@@ -1,8 +1,10 @@
 //! `subjects-ext` annotation extension.
 //!
 //! Ported from `contingency_dsl/annotations/subjects/`. Contributes
-//! `@species`, `@strain`, `@deprivation`, `@history`, `@n`.
+//! `@species`, `@strain`, `@deprivation`, `@history`, `@n`,
+//! `@sex`, `@age`, `@housing`, `@body_weight`, `@prefeeding`, `@pretraining`.
 
+use crate::annotations::rules;
 use crate::annotations::util::{
     param, param_number, param_str, positional_int, positional_number, positional_str,
     repr_annotation_value,
@@ -10,7 +12,12 @@ use crate::annotations::util::{
 use crate::ast::{Annotation, AnnotationValue};
 use crate::extensions::AnnotationExtension;
 
-const KEYWORDS: &[&str] = &["species", "strain", "deprivation", "history", "n"];
+const KEYWORDS: &[&str] = &[
+    "species", "strain", "deprivation", "history", "n", "sex", "age", "housing", "body_weight",
+    "prefeeding", "pretraining",
+];
+/// The keywords of which a program has at most one, beside those of `rules`.
+const SINGLE: &[&str] = &["species", "strain", "deprivation", "history", "n"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeciesAnnotation {
@@ -53,9 +60,9 @@ impl AnnotationExtension for SubjectsExtension {
         KEYWORDS
     }
     fn validate(&self, annotations: &[Annotation]) -> Vec<String> {
-        let mut diag: Vec<String> = Vec::new();
+        let mut diag = rules::validate(annotations);
         let mut counts: std::collections::BTreeMap<&str, usize> =
-            KEYWORDS.iter().copied().map(|k| (k, 0)).collect();
+            SINGLE.iter().copied().map(|k| (k, 0)).collect();
 
         for ann in annotations {
             let kw = ann.keyword.as_str();

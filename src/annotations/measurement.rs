@@ -112,6 +112,8 @@ const KEYWORDS: &[&str] = &[
     "logging",
     "iri_window",
     "warmup_exclude",
+    "session",
+    "probe_policy",
 ];
 
 #[derive(Debug, Default, Clone, Copy)]
