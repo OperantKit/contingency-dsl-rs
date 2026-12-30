@@ -1,7 +1,8 @@
 //! `temporal-ext` annotation extension.
 //!
 //! Ported from `contingency_dsl/annotations/temporal/`. Contributes
-//! `@clock`, `@warmup`, `@algorithm`, `@post_blackout`, `@iti`, `@random_timer`.
+//! `@clock`, `@warmup`, `@algorithm`, `@post_blackout`, `@iti`, `@random_timer`,
+//! `@components`.
 
 use crate::annotations::rules;
 use crate::annotations::util::{
@@ -42,7 +43,7 @@ impl TemporalExtension {
     pub const NAME: &'static str = "temporal-ext";
     pub const VERSION: &'static str = "0.1.0";
     pub const KEYWORDS: &'static [&'static str] =
-        &["clock", "warmup", "algorithm", "post_blackout", "iti", "random_timer"];
+        &["clock", "warmup", "algorithm", "post_blackout", "iti", "random_timer", "components"];
 }
 
 impl AnnotationExtension for TemporalExtension {

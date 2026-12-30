@@ -91,13 +91,15 @@ struct Rule {
     once: bool,
     /// At least one argument.
     some: bool,
+    /// An argument that needs `order="random"`.
+    random: Option<&'static str>,
 }
 
 const fn rule(keyword: &'static str, args: &'static [Arg]) -> Rule {
-    Rule { keyword, args, once: false, some: false }
+    Rule { keyword, args, once: false, some: false, random: None }
 }
 const fn once(keyword: &'static str, args: &'static [Arg]) -> Rule {
-    Rule { keyword, args, once: true, some: false }
+    Rule { keyword, args, once: true, some: false, random: None }
 }
 
 const VALUE: Arg = arg("value", &[Text]).required();
@@ -114,9 +116,11 @@ const RULES: &[Rule] = &[
         args: &[arg("magazine", DAYS).from(0.0), arg("lever", DAYS).from(0.0), arg("criterion", &[Text])],
         once: true,
         some: true,
+        random: None,
     },
     rule("feeder", &[VALUE, arg("min_cycle", &[Time]).from(0.0), arg("position", &[Text]), arg("light", &[Text])]),
     rule("retracted", &[VALUE, arg("during", &[Text])]),
+    rule("reinforcer", &[arg("clock_resume", &[Text]).one_of(&["delivery", "availability", "post_consumption"])]),
     rule("signal", &[VALUE, arg("level", &[Text]), arg("duration", &[Time]).above(0.0)]),
     rule("post_blackout", &[arg("duration", &[Time]).required().above(0.0)]),
     rule(
@@ -128,6 +132,20 @@ const RULES: &[Rule] = &[
         ],
     ),
     rule("random_timer", &[arg("every", &[Time]).required().above(0.0), arg("p", &[Number]).required().above(0.0).to(1.0)]),
+    Rule {
+        keyword: "components",
+        args: &[
+            arg("duration", &[Time]).above(0.0),
+            arg("order", &[Text]).one_of(&["fixed", "random"]),
+            arg("max_in_a_row", &[Integer]).from(1.0),
+            arg("per_session", &[Integer]).from(1.0),
+            arg("at_end", &[Text]).one_of(&["finish", "cut"]),
+            arg("unobtained", &[Text]).one_of(&["keep", "cancel"]),
+        ],
+        once: true,
+        some: true,
+        random: Some("max_in_a_row"),
+    },
     rule("session_days", &[arg("value", &[Integer, Text]).required().from(1.0).to(7.0)]),
     rule("exposures", &[arg("value", &[Integer]).required().from(1.0)]),
     rule("counterbalance", &[VALUE]),
@@ -182,6 +200,15 @@ fn check(ann: &Annotation, rule: &Rule, diagnostics: &mut Vec<String>) {
                 ));
             }
             _ => {}
+        }
+    }
+    let param = |name: &str| ann.params.as_ref().and_then(|p| p.get(name));
+    if let Some(name) = rule.random.filter(|name| param(name).is_some()) {
+        if !matches!(param("order"), Some(AnnotationValue::Str(s)) if s == "random") {
+            diagnostics.push(format!(
+                "{prefix}_{}_WITHOUT_RANDOM: {name} requires order=\"random\"",
+                name.to_uppercase()
+            ));
         }
     }
 }

@@ -581,6 +581,9 @@ impl Parser {
             validate_annotation_in_scope(ann, true)?;
         }
         validate_program_annotation_cross(&program_annotations)?;
+        if program_annotations.iter().any(|a| a.keyword == "components") {
+            require_alternation(&schedule)?;
+        }
         validate_schedule_annotations(&schedule)?;
 
         Ok(Program {
@@ -5016,6 +5019,9 @@ fn validate_schedule_annotations(expr: &ScheduleExpr) -> Result<()> {
                 if a.keyword == "trial_mix" {
                     validate_trial_mix(a, &boxed.expr)?;
                 }
+                if a.keyword == "components" {
+                    require_alternation(&boxed.expr)?;
+                }
             }
             validate_schedule_annotations(&boxed.expr)?;
         }
@@ -5035,6 +5041,32 @@ fn validate_schedule_annotations(expr: &ScheduleExpr) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// `@components` says how `Mult` or `Mix` presents its components, so it needs one of them.
+/// A `let` name is not expanded here, and is taken to be one.
+fn require_alternation(schedule: &ScheduleExpr) -> Result<()> {
+    fn found(expr: &ScheduleExpr) -> bool {
+        match expr {
+            ScheduleExpr::IdentifierRef(_) => true,
+            ScheduleExpr::Compound(c) => {
+                matches!(c.combinator, Combinator::Mult | Combinator::Mix) || c.components.iter().any(found)
+            }
+            ScheduleExpr::Annotated(a) => found(&a.expr),
+            ScheduleExpr::LimitedHold(lh) => found(&lh.inner),
+            ScheduleExpr::Modifier(m) => m.inner.as_deref().is_some_and(found),
+            ScheduleExpr::TimeoutWrapped(tw) => found(&tw.inner),
+            ScheduleExpr::ResponseCostWrapped(rw) => found(&rw.inner),
+            _ => false,
+        }
+    }
+    if found(schedule) {
+        return Ok(());
+    }
+    Err(DslError::semantic(
+        "COMPONENTS_WRONG_SCHEDULE: @components applies to Mult and Mix",
+        SourceSpan::new(1, 1),
+    ))
 }
 
 fn validate_program_annotation_cross(anns: &[Annotation]) -> Result<()> {

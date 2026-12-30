@@ -17,7 +17,7 @@ fn codes(text: &str) -> Vec<String> {
     ])
     .expect("composes");
     // The parser itself reports some of the values of @iti, with the same codes.
-    let found = match parse(&format!("{text}\n\nFI 10-s")) {
+    let found = match parse(&format!("{text}\n\nMult(FI 10-s, EXT)")) {
         Ok(program) => registry.validate(&program.program_annotations),
         Err(error) => vec![error.message],
     };
@@ -44,6 +44,9 @@ fn accepted() {
         r#"@signal("tone", level="105 dB", duration=0.5-s)"#,
         r#"@session(trials=72)"#,
         r#"@probe_policy(baseline_reinforced=true, probe_ratio=0.5)"#,
+        r#"@components(duration=60-s, order="random", max_in_a_row=2, per_session=12, at_end="finish", unobtained="keep")"#,
+        r#"@components(duration=180, order="fixed", at_end="cut", unobtained="cancel")"#,
+        r#"@reinforcer("food", duration=2, clock_resume="post_consumption")"#,
     ] {
         assert_eq!(codes(text), Vec::<String>::new(), "{text}");
     }
@@ -77,6 +80,17 @@ fn refused() {
         (r#"@counterbalance"#, "COUNTERBALANCE_MISSING_VALUE"),
         (r#"@signal("tone", duration=0-s)"#, "SIGNAL_INVALID_DURATION"),
         (r#"@session(blocks=6)"#, "SESSION_BLOCKS_WITHOUT_BLOCK_SIZE"),
+        (r#"@components"#, "COMPONENTS_EMPTY"),
+        (r#"@components(duration=0-s)"#, "COMPONENTS_INVALID_DURATION"),
+        (r#"@components(order="strict")"#, "COMPONENTS_INVALID_ORDER"),
+        (r#"@components(order="random", max_in_a_row=0)"#, "COMPONENTS_INVALID_MAX_IN_A_ROW"),
+        (r#"@components(order="fixed", max_in_a_row=2)"#, "COMPONENTS_MAX_IN_A_ROW_WITHOUT_RANDOM"),
+        (r#"@components(max_in_a_row=2)"#, "COMPONENTS_MAX_IN_A_ROW_WITHOUT_RANDOM"),
+        (r#"@components(per_session=1.5)"#, "COMPONENTS_INVALID_PER_SESSION"),
+        (r#"@components(at_end="stop")"#, "COMPONENTS_INVALID_AT_END"),
+        (r#"@components(unobtained="lost")"#, "COMPONENTS_INVALID_UNOBTAINED"),
+        (r#"@components(order="fixed") @components(order="fixed")"#, "COMPONENTS_MULTIPLE"),
+        (r#"@reinforcer("food", clock_resume="later")"#, "REINFORCER_INVALID_CLOCK_RESUME"),
     ] {
         assert_eq!(codes(text), [code], "{text}");
     }
@@ -90,4 +104,26 @@ fn full_names() {
     let refused = parse("@subjects.chamber(\"x\")\n\nFR 1").unwrap_err();
     assert!(refused.to_string().contains("'@apparatus.chamber'"), "{refused}");
     assert!(parse("import subjects\n\nFR 1").is_err());
+}
+
+#[test]
+fn components_belong_to_an_alternating_schedule() {
+    for text in [
+        "Mult(FI 5-s, EXT) @components(duration=60-s)",
+        "Mix(FI 5-s, EXT) @components(duration=60-s)",
+        "@components(duration=60-s)\n\nMult(FI 5-s, EXT)",
+        "let m = Mult(FI 5-s, EXT)\nm @components(duration=60-s)",
+        "Chain(FR 1, Mult(FI 5-s, EXT) @components(duration=60-s))",
+    ] {
+        assert!(parse(text).is_ok(), "{text}: {:?}", parse(text));
+    }
+    for text in [
+        "FI 5-s @components(duration=60-s)",
+        "Conc(FI 5-s, EXT, COD=0-s) @components(duration=60-s)",
+        "@components(duration=60-s)\n\nFI 5-s",
+        "Mult(FI 5-s @components(duration=60-s), EXT)",
+    ] {
+        let error = parse(text).expect_err(text);
+        assert!(error.message.starts_with("COMPONENTS_WRONG_SCHEDULE"), "{text}: {error}");
+    }
 }

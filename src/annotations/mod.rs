@@ -40,7 +40,7 @@ pub fn category_of(keyword: &str) -> Option<&'static str> {
             "apparatus"
         }
         "reinforcer" | "punisher" | "consequentStimulus" | "sd" | "brief" | "signal" | "clock" | "warmup" | "algorithm"
-        | "post_blackout" | "iti" | "random_timer" | "context" | "session_days" | "exposures"
+        | "post_blackout" | "iti" | "random_timer" | "components" | "context" | "session_days" | "exposures"
         | "counterbalance" => "procedure",
         "session_end" | "baseline" | "steady_state" | "dependent_measure" | "training_volume"
         | "microstructure" | "phase_end" | "logging" | "iri_window" | "warmup_exclude"
