@@ -39,3 +39,23 @@ pub use serializer::{
     expr_to_json, json_to_string, paper_to_json, phase_sequence_to_json, program_to_json,
 };
 pub use tokens::{Token, TokenType};
+
+/// Compiles and runs every `rust` code block in `README.md` as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
+/// Compiles and runs every `rust` code block in `README.ja.md` as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.ja.md")]
+pub struct ReadmeJaDoctests;
+
+/// Compiles and runs every `rust` code block in `docs/en/usage.md` as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/en/usage.md")]
+pub struct UsageDoctests;
+
+/// Compiles and runs every `rust` code block in `docs/ja/usage.md` as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/ja/usage.md")]
+pub struct UsageJaDoctests;
