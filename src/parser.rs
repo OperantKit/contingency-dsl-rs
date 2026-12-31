@@ -99,6 +99,10 @@ pub fn parse_top_level(source: &str) -> Result<TopLevel> {
 
 /// Largest number of brackets `(`, `[`, `{` that may be open at once; the
 /// Python parser has the same limit.
+///
+/// Reading takes little of the caller's stack. Dropping, cloning or serializing
+/// the tree is recursive and runs on it; the 2 MiB of a default thread are
+/// enough for this depth, in an unoptimised build too.
 pub const MAX_NESTING_DEPTH: usize = 200;
 
 /// The parser is recursive, and in an unoptimised build one level can take

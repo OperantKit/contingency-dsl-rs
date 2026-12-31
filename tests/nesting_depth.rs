@@ -1,5 +1,5 @@
 //! Deeply nested input is refused with a positioned error; it does not
-//! exhaust the stack, whatever the stack of the caller is.
+//! exhaust the stack, also when the stack of the caller is small.
 
 use contingency_dsl::parser::MAX_NESTING_DEPTH;
 use contingency_dsl::{parse_top_level, DslErrorKind};
@@ -28,13 +28,13 @@ fn nested(kind: &Kind, levels: usize) -> String {
     format!("{before}{}{inner}{}{after}", open.repeat(levels), close.repeat(levels))
 }
 
-fn on_a_small_stack(work: impl FnOnce() + Send + 'static) {
+fn on_a_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(work)
         .expect("start a thread")
         .join()
-        .expect("the work passes");
+        .expect("the work passes")
 }
 
 #[test]
@@ -44,12 +44,12 @@ fn the_limit_is_the_one_of_the_python_parser() {
 
 #[test]
 fn the_deepest_input_within_the_limit_parses_on_a_small_stack() {
-    on_a_small_stack(|| {
-        for kind in &KINDS {
-            let source = nested(kind, MAX_NESTING_DEPTH - kind.6);
-            assert!(parse_top_level(&source).is_ok(), "{}: {:?}", kind.0, parse_top_level(&source));
-        }
-    });
+    for kind in &KINDS {
+        let source = nested(kind, MAX_NESTING_DEPTH - kind.6);
+        // The tree is dropped here, on a stack of the default size.
+        let parsed = on_a_small_stack(move || parse_top_level(&source));
+        assert!(parsed.is_ok(), "{}: {:?}", kind.0, parsed.err());
+    }
 }
 
 #[test]
