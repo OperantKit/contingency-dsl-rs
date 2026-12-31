@@ -406,7 +406,8 @@ fn try_emit_time_unit(
             probe += 1;
         }
     }
-    let remaining: String = line[probe..].iter().collect();
+    // The longest unit has three letters.
+    let remaining: String = line[probe..].iter().take(3).collect();
 
     if remaining.starts_with("min") {
         let end = probe + 3;

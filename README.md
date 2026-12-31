@@ -75,8 +75,7 @@ echo 'Conc(VI 30-s, VI 60-s, COD=2-s)' | cargo run --quiet -- check -
 ## Scope
 
 - Schedules are not executed.
-- At most 200 brackets may be open at once, as in contingency-dsl-py. Deeper input is a `ParseError` with its position. In a debug build for WebAssembly the stack ends earlier.
-- The length of a chain of `let` bindings is not limited. `expand_bindings` and `collect_warnings` nest as deep as the chain, and a chain of hundreds can exhaust the stack.
+- Schedules nest as deep as memory allows. The depth does not use the call stack, so neither reading nor dropping, cloning, comparing, or serializing a tree depends on the stack of the thread. contingency-dsl-py refuses input with more than 200 open brackets.
 - Some input is treated more strictly than in contingency-dsl-py. [Differences](docs/en/conformance.md)
 
 ## Position

@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 
 use crate::enums::{Combinator, Distribution, Domain};
+use crate::nested::Nested;
 
 /// 2D schedule type: Distribution × Domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,7 +113,7 @@ pub enum CombinatorParamValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Compound {
     pub combinator: Combinator,
-    pub components: Vec<ScheduleExpr>,
+    pub components: Nested<Vec<ScheduleExpr>>,
     /// Preserved insertion order is not semantically meaningful; the serializer
     /// emits keys in fixture-compatible canonical order.
     pub params: Option<BTreeMap<String, CombinatorParamValue>>,
@@ -124,7 +125,7 @@ pub struct Modifier {
     pub kind: ModifierKind,
     pub value: Option<f64>,
     pub time_unit: Option<String>,
-    pub inner: Option<Box<ScheduleExpr>>,
+    pub inner: Option<Nested<ScheduleExpr>>,
     pub pr_step: Option<String>,
     pub pr_start: Option<f64>,
     pub pr_increment: Option<f64>,
@@ -165,7 +166,7 @@ impl ModifierKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LimitedHold {
     pub hold_duration: f64,
-    pub inner: Box<ScheduleExpr>,
+    pub inner: Nested<ScheduleExpr>,
     pub time_unit: Option<String>,
 }
 
@@ -195,7 +196,7 @@ pub struct Timeout {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimeoutWrapped {
-    pub inner: Box<ScheduleExpr>,
+    pub inner: Nested<ScheduleExpr>,
     pub timeout: Timeout,
 }
 
@@ -212,7 +213,7 @@ impl ResponseCost {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseCostWrapped {
-    pub inner: Box<ScheduleExpr>,
+    pub inner: Nested<ScheduleExpr>,
     pub response_cost: ResponseCost,
 }
 
@@ -251,7 +252,7 @@ pub enum TrialParam {
     Float(f64),
     Str(String),
     Numeric(NumericPayload),
-    Schedule(Box<ScheduleExpr>),
+    Schedule(Nested<ScheduleExpr>),
     Json(JsonValue),
 }
 
@@ -324,7 +325,7 @@ pub struct ExtensionCall {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtensionValue {
     Plain(AnnotationValue),
-    Schedule(Box<ScheduleExpr>),
+    Schedule(Nested<ScheduleExpr>),
 }
 
 /// Operant-layer expression union.
@@ -351,7 +352,7 @@ pub enum ScheduleExpr {
     RespondentExtension(RespondentExtensionCall),
     /// Annotated schedule expression (leaf form that carries trailing
     /// annotations).
-    Annotated(Box<AnnotatedSchedule>),
+    Annotated(Nested<AnnotatedSchedule>),
 }
 
 // --- Annotation nodes (§4.7) ---
@@ -601,6 +602,6 @@ pub enum JsonValue {
     Int(i64),
     Float(f64),
     String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
+    Array(Nested<Vec<JsonValue>>),
+    Object(Nested<BTreeMap<String, JsonValue>>),
 }

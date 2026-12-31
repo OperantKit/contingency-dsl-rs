@@ -13,12 +13,14 @@ pub mod errors;
 pub mod experiment;
 pub mod extensions;
 pub mod lexer;
+pub mod nested;
 pub mod parser;
 mod progressive;
 pub mod representations;
 pub mod respondent_parser;
 pub mod serializer;
 pub mod tokens;
+mod trampoline;
 
 pub use algebra::simplify_algebra;
 pub use annotations::{

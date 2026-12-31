@@ -22,7 +22,9 @@ use crate::ast::{
     Special, SpecialKind,
 };
 use crate::enums::Combinator;
+use crate::nested::Nested;
 use crate::parser::expand_bindings;
+use crate::trampoline::{Call, Trampoline};
 
 /// Expand the `let` bindings of `program`, then simplify its operant
 /// schedule. Respondent schedules are returned as they are.
@@ -35,26 +37,40 @@ use crate::parser::expand_bindings;
 pub fn simplify_algebra(program: Program) -> Program {
     let mut program = expand_bindings(program);
     if let ProgramSchedule::Operant(expr) = program.schedule {
-        program.schedule = ProgramSchedule::Operant(simplify(expr));
+        program.schedule = {
+            let calls = Trampoline::default();
+            ProgramSchedule::Operant(calls.run(simplify(&calls, expr)))
+        };
     }
     program
 }
 
-fn simplify(expr: ScheduleExpr) -> ScheduleExpr {
+/// Simplify a schedule inside another one.
+async fn inner(calls: &Trampoline, expr: ScheduleExpr) -> ScheduleExpr {
+    let of_inner = calls.clone();
+    let call: Call<ScheduleExpr> = Box::pin(async move { simplify(&of_inner, expr).await });
+    calls.enter(call).await
+}
+
+async fn simplify(calls: &Trampoline, expr: ScheduleExpr) -> ScheduleExpr {
     match expr {
         ScheduleExpr::Compound(mut c) => {
-            c.components = c.components.into_iter().map(simplify).collect();
+            let mut components = Vec::with_capacity(c.components.len());
+            for component in c.components {
+                components.push(inner(calls, component).await);
+            }
+            c.components = components.into();
             rewrite_compound(c)
         }
-        ScheduleExpr::Modifier(m) => simplify_modifier(m),
+        ScheduleExpr::Modifier(m) => simplify_modifier(calls, m).await,
         ScheduleExpr::LimitedHold(mut lh) => {
-            lh.inner = Box::new(simplify(*lh.inner));
+            lh.inner = Nested::new(inner(calls, lh.inner.into_inner()).await);
             ScheduleExpr::LimitedHold(lh)
         }
         ScheduleExpr::Annotated(boxed) => {
-            let AnnotatedSchedule { expr, annotations } = *boxed;
-            ScheduleExpr::Annotated(Box::new(AnnotatedSchedule {
-                expr: simplify(expr),
+            let AnnotatedSchedule { expr, annotations } = boxed.into_inner();
+            ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule {
+                expr: inner(calls, expr).await,
                 annotations,
             }))
         }
@@ -62,20 +78,20 @@ fn simplify(expr: ScheduleExpr) -> ScheduleExpr {
     }
 }
 
-fn simplify_modifier(mut m: Modifier) -> ScheduleExpr {
-    let Some(inner) = m.inner.take() else {
+async fn simplify_modifier(calls: &Trampoline, mut m: Modifier) -> ScheduleExpr {
+    let Some(repeated) = m.inner.take() else {
         return ScheduleExpr::Modifier(m);
     };
-    let inner = simplify(*inner);
+    let inner = inner(calls, repeated.into_inner()).await;
     match (m.kind, m.value) {
         (ModifierKind::Repeat, Some(1.0)) => inner,
         (ModifierKind::Repeat, Some(n)) if n > 1.0 => rewrite_compound(Compound {
             combinator: Combinator::Tand,
-            components: vec![inner; n as usize],
+            components: vec![inner; n as usize].into(),
             params: None,
         }),
         _ => {
-            m.inner = Some(Box::new(inner));
+            m.inner = Some(Nested::new(inner));
             ScheduleExpr::Modifier(m)
         }
     }
@@ -87,7 +103,7 @@ fn rewrite_compound(mut c: Compound) -> ScheduleExpr {
         return ScheduleExpr::Compound(c);
     }
     if is_associative(c.combinator) {
-        c.components = flatten(c.combinator, c.components);
+        c.components = flatten(c.combinator, c.components.into_inner()).into();
     }
     match c.combinator {
         Combinator::Alt => collapse(c, SpecialKind::Ext, SpecialKind::Crf),

@@ -27,6 +27,7 @@ use std::fmt;
 use crate::ast::{
     AnnotatedSchedule, Annotation, Atomic, LimitedHold, ScheduleExpr, ScheduleType,
 };
+use crate::nested::Nested;
 use crate::enums::{Distribution, Domain};
 
 /// Why a conversion was rejected.
@@ -203,14 +204,14 @@ pub fn from_ttau(
     if params.tau < params.t {
         expr = ScheduleExpr::LimitedHold(LimitedHold {
             hold_duration: params.tau,
-            inner: Box::new(expr),
+            inner: Nested::new(expr),
             time_unit: None,
         });
     }
     if params.annotations.is_empty() {
         return Ok(expr);
     }
-    Ok(ScheduleExpr::Annotated(Box::new(AnnotatedSchedule {
+    Ok(ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule {
         expr,
         annotations: params.annotations.clone(),
     })))

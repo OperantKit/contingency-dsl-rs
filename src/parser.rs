@@ -21,7 +21,9 @@
 //! respondent primitives, experiment-layer blocks, annotations, extensions)
 //! is a parse error until implemented in a later pass.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::annotations::{category_of, CATEGORIES};
 use crate::ast::{
@@ -37,9 +39,11 @@ use crate::criterion::CriterionClauses;
 use crate::enums::{Combinator, Distribution, Domain, KW_ARG_KEYWORDS, LOWERCASE_RESERVED};
 use crate::errors::{DslError, DslErrorKind, Result, SourceSpan};
 use crate::lexer::tokenize;
+use crate::nested::Nested;
 use crate::progressive::{intercalate, Interleave, Steps};
 use crate::serializer::expr_to_json;
 use crate::tokens::{Token, TokenType};
+use crate::trampoline::{Call, Trampoline};
 
 /// Top-level AST root: a single-schedule Program, a PhaseSequence produced by
 /// phase / shaping / progressive blocks, or a Paper wrapping multiple
@@ -90,60 +94,7 @@ pub fn parse_top_level(source: &str) -> Result<TopLevel> {
             return Err(e);
         }
     };
-    let depth = nesting_depth(&tokens)?;
-    if depth <= DEPTH_ON_CALLER_STACK {
-        return parse_tokens(tokens);
-    }
-    parse_tokens_on_large_stack(tokens)
-}
-
-/// Largest number of brackets `(`, `[`, `{` that may be open at once; the
-/// Python parser has the same limit.
-///
-/// Reading takes little of the caller's stack. Dropping, cloning or serializing
-/// the tree is recursive and runs on it; the 2 MiB of a default thread are
-/// enough for this depth, in an unoptimised build too.
-pub const MAX_NESTING_DEPTH: usize = 200;
-
-/// The parser is recursive, and in an unoptimised build one level can take
-/// tens of kilobytes. Up to this depth the stack of the caller is enough.
-const DEPTH_ON_CALLER_STACK: usize = 8;
-
-/// Enough for [`MAX_NESTING_DEPTH`] levels in an unoptimised build. The
-/// system commits only the pages that are used.
-#[cfg(not(target_family = "wasm"))]
-const LARGE_STACK_BYTES: usize = 64 * 1024 * 1024;
-
-/// The largest number of brackets open at once, whichever kind closes which:
-/// the parser itself reports a mismatch.
-///
-/// # Errors
-///
-/// At the bracket that opens level `MAX_NESTING_DEPTH + 1`.
-fn nesting_depth(tokens: &[Token]) -> Result<usize> {
-    let (mut open, mut deepest) = (0usize, 0usize);
-    for token in tokens {
-        match token.ty {
-            TokenType::LParen | TokenType::LBracket | TokenType::LBrace => {
-                open += 1;
-                if open > MAX_NESTING_DEPTH {
-                    return Err(DslError::parse(
-                        format!(
-                            "nesting depth exceeds the limit of {MAX_NESTING_DEPTH} \
-                             open brackets ('(', '[', '{{')"
-                        ),
-                        token.span(),
-                    ));
-                }
-                deepest = deepest.max(open);
-            }
-            TokenType::RParen | TokenType::RBracket | TokenType::RBrace => {
-                open = open.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    Ok(deepest)
+    parse_tokens(tokens)
 }
 
 fn parse_tokens(tokens: Vec<Token>) -> Result<TopLevel> {
@@ -155,44 +106,30 @@ fn parse_tokens(tokens: Vec<Token>) -> Result<TopLevel> {
     }
 }
 
-/// Parse on a thread of its own, so that the depth that can be read does not
-/// depend on the stack of the caller.
-#[cfg(not(target_family = "wasm"))]
-fn parse_tokens_on_large_stack(tokens: Vec<Token>) -> Result<TopLevel> {
-    let parser = std::thread::Builder::new()
-        .name("contingency-dsl-parser".into())
-        .stack_size(LARGE_STACK_BYTES)
-        .spawn(move || parse_tokens(tokens));
-    match parser.map(std::thread::JoinHandle::join) {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
-        Err(e) => Err(DslError::parse(
-            format!("no thread could be started to read the nested input: {e}"),
-            SourceSpan::new(1, 1),
-        )),
-    }
-}
-
-/// WebAssembly has no threads to start.
-#[cfg(target_family = "wasm")]
-fn parse_tokens_on_large_stack(tokens: Vec<Token>) -> Result<TopLevel> {
-    parse_tokens(tokens)
-}
-
+/// Clones read on from the same place: an inner call has a clone of its own.
+#[derive(Clone)]
 pub struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
+    tokens: Rc<Vec<Token>>,
+    pos: Rc<Cell<usize>>,
     warnings: Vec<String>,
     /// The first problem the checks of the experiment layer found. It is
     /// reported when the whole source is read, after any syntax error.
     problem: Option<DslError>,
     /// The names the file imports.
-    imports: BTreeSet<String>,
+    imports: Rc<BTreeSet<String>>,
+    calls: Trampoline,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, warnings: Vec::new(), problem: None, imports: BTreeSet::new() }
+        Self {
+            tokens: Rc::new(tokens),
+            pos: Rc::default(),
+            warnings: Vec::new(),
+            problem: None,
+            imports: Rc::default(),
+            calls: Trampoline::default(),
+        }
     }
 
     /// Keep `problem` for when the whole source is read.
@@ -201,16 +138,16 @@ impl Parser {
     }
 
     pub(crate) fn peek(&self) -> &Token {
-        &self.tokens[self.pos]
+        &self.tokens[self.pos.get()]
     }
 
     pub(crate) fn peek_at(&self, offset: usize) -> Option<&Token> {
-        self.tokens.get(self.pos + offset)
+        self.tokens.get(self.pos.get() + offset)
     }
 
     pub(crate) fn advance(&mut self) -> Token {
-        let t = self.tokens[self.pos].clone();
-        self.pos += 1;
+        let t = self.tokens[self.pos.get()].clone();
+        self.pos.set(self.pos.get() + 1);
         t
     }
 
@@ -311,7 +248,7 @@ impl Parser {
                     name.value
                 ));
             }
-            if !self.imports.insert(name.value.clone()) {
+            if !Rc::make_mut(&mut self.imports).insert(name.value.clone()) {
                 return refuse(format!("DUPLICATE_IMPORT: '{}' is already imported", name.value));
             }
             let mut source = None;
@@ -379,7 +316,7 @@ impl Parser {
     }
 
     /// `extension_call ::= module_name "." ident "(" extension_args? ")"`.
-    fn parse_extension_call(&mut self) -> Result<ScheduleExpr> {
+    async fn read_extension_call(&mut self) -> Result<ScheduleExpr> {
         let (module, name) = self.parse_module_member()?;
         self.expect(TokenType::LParen, "after an imported schedule")?;
         let mut args = Vec::new();
@@ -394,7 +331,7 @@ impl Parser {
             if named {
                 self.advance();
                 self.advance(); // =
-                let value = self.parse_extension_value()?;
+                let value = self.read_extension_value().await?;
                 if params.insert(key.value.clone(), value).is_some() {
                     return Err(DslError::parse(
                         format!("argument '{}' of {module}.{name} is given twice", key.value),
@@ -407,7 +344,7 @@ impl Parser {
                     key.span(),
                 ));
             } else {
-                args.push(self.parse_extension_value()?);
+                args.push(self.read_extension_value().await?);
             }
         }
         self.advance(); // )
@@ -415,7 +352,7 @@ impl Parser {
     }
 
     /// A plain value, or a schedule.
-    fn parse_extension_value(&mut self) -> Result<ExtensionValue> {
+    async fn read_extension_value(&mut self) -> Result<ExtensionValue> {
         let plain = self.at_any(&[
             TokenType::Number,
             TokenType::Minus,
@@ -425,9 +362,9 @@ impl Parser {
         ]) || self.at_word("true")
             || self.at_word("false");
         Ok(if plain {
-            ExtensionValue::Plain(self.parse_annotation_value()?)
+            ExtensionValue::Plain(self.read_annotation_value().await?)
         } else {
-            ExtensionValue::Schedule(Box::new(self.parse_schedule()?))
+            ExtensionValue::Schedule(Nested::new(self.inner_schedule().await?))
         })
     }
 
@@ -587,15 +524,15 @@ impl Parser {
         if !routed.is_empty() {
             schedule = match schedule {
                 ScheduleExpr::Annotated(boxed) => {
-                    let AnnotatedSchedule { expr, mut annotations } = *boxed;
+                    let AnnotatedSchedule { expr, mut annotations } = boxed.into_inner();
                     let mut v = std::mem::take(&mut routed);
                     v.append(&mut annotations);
-                    ScheduleExpr::Annotated(Box::new(AnnotatedSchedule {
+                    ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule {
                         expr,
                         annotations: v,
                     }))
                 }
-                other => ScheduleExpr::Annotated(Box::new(AnnotatedSchedule {
+                other => ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule {
                     expr: other,
                     annotations: routed,
                 })),
@@ -803,9 +740,9 @@ impl Parser {
         // top-level boundary (another top-level block keyword at column 1, or
         // end of input). This avoids trying to parse a template containing
         // unresolved Placeholder tokens.
-        let start = self.pos;
-        while self.pos < self.tokens.len() {
-            let t = &self.tokens[self.pos];
+        let start = self.pos.get();
+        while self.pos.get() < self.tokens.len() {
+            let t = &self.tokens[self.pos.get()];
             if t.ty == TokenType::Eof {
                 break;
             }
@@ -818,9 +755,9 @@ impl Parser {
             ) {
                 break;
             }
-            self.pos += 1;
+            self.pos.set(self.pos.get() + 1);
         }
-        let end = self.pos;
+        let end = self.pos.get();
 
         let template = self.tokens[start..end].to_vec();
 
@@ -913,7 +850,7 @@ impl Parser {
         if let Some(phase) = declared.iter().rev().find(|p| p.label == target.value) {
             return Ok(phase.clone());
         }
-        let names_later_block = self.tokens[self.pos..].windows(2).any(|pair| {
+        let names_later_block = self.tokens[self.pos.get()..].windows(2).any(|pair| {
             pair[0].ty == TokenType::Progressive && pair[1].value == target.value
         });
         let message = if names_later_block {
@@ -1009,7 +946,7 @@ impl Parser {
                 }
                 "approximations" => {
                     if let AnnotationValue::Json(JsonValue::Array(xs)) = v {
-                        approximations = Some(xs);
+                        approximations = Some(xs.into_inner());
                     }
                 }
                 "dimension" => {
@@ -1114,7 +1051,7 @@ impl Parser {
         if let Some(xs) = approximations {
             params.insert(
                 "approximations".into(),
-                AnnotationValue::Json(JsonValue::Array(xs)),
+                AnnotationValue::Json(JsonValue::Array(xs.into())),
             );
         }
         if let Some(d) = &dimension {
@@ -1244,7 +1181,7 @@ impl Parser {
         })
     }
 
-    pub(crate) fn parse_annotation(&mut self) -> Result<Annotation> {
+    async fn read_annotation(&mut self) -> Result<Annotation> {
         self.expect(TokenType::At, "@")?;
         let key_tok = self.peek().clone();
         let keyword = match key_tok.ty {
@@ -1306,7 +1243,7 @@ impl Parser {
             }
             if !self.at(TokenType::RParen) {
                 // First arg: either <positional> or <kw>=<value>.
-                let kv = self.parse_annotation_arg()?;
+                let kv = self.read_annotation_arg().await?;
                 match kv {
                     (Some(k), v) => {
                         let mut pm: BTreeMap<String, AnnotationValue> = BTreeMap::new();
@@ -1319,7 +1256,7 @@ impl Parser {
                 }
                 while self.at(TokenType::Comma) {
                     self.advance();
-                    let kv = self.parse_annotation_arg()?;
+                    let kv = self.read_annotation_arg().await?;
                     match kv {
                         (Some(k), v) => {
                             let pm = params.get_or_insert_with(BTreeMap::new);
@@ -1345,7 +1282,7 @@ impl Parser {
         })
     }
 
-    fn parse_annotation_arg(&mut self) -> Result<(Option<String>, AnnotationValue)> {
+    async fn read_annotation_arg(&mut self) -> Result<(Option<String>, AnnotationValue)> {
         // Lookahead for `<ident>=`.
         let is_kw = matches!(
             self.peek().ty,
@@ -1361,14 +1298,14 @@ impl Parser {
         if is_kw {
             let key = self.advance();
             self.advance(); // =
-            let v = self.parse_annotation_value()?;
+            let v = self.read_annotation_value().await?;
             return Ok((Some(key.value), v));
         }
-        let v = self.parse_annotation_value()?;
+        let v = self.read_annotation_value().await?;
         Ok((None, v))
     }
 
-    fn parse_annotation_value(&mut self) -> Result<AnnotationValue> {
+    async fn read_annotation_value(&mut self) -> Result<AnnotationValue> {
         let t = self.peek().clone();
         match t.ty {
             TokenType::StringLiteral => {
@@ -1395,7 +1332,7 @@ impl Parser {
                             u.value
                         }),
                     );
-                    return Ok(AnnotationValue::Json(JsonValue::Object(m)));
+                    return Ok(AnnotationValue::Json(JsonValue::Object(m.into())));
                 }
                 if t.value.contains('.') {
                     Ok(AnnotationValue::Float(t.value.parse().unwrap_or(0.0)))
@@ -1425,7 +1362,7 @@ impl Parser {
                             u.value
                         }),
                     );
-                    return Ok(AnnotationValue::Json(JsonValue::Object(m)));
+                    return Ok(AnnotationValue::Json(JsonValue::Object(m.into())));
                 }
                 if nt.value.contains('.') {
                     Ok(AnnotationValue::Float(
@@ -1441,29 +1378,29 @@ impl Parser {
                 self.advance();
                 let mut items = Vec::new();
                 if !self.at(TokenType::RBracket) {
-                    items.push(annotation_value_to_json(&self.parse_annotation_value()?));
+                    items.push(annotation_value_to_json(&self.inner_annotation_value().await?));
                     while self.at(TokenType::Comma) {
                         self.advance();
-                        items.push(annotation_value_to_json(&self.parse_annotation_value()?));
+                        items.push(annotation_value_to_json(&self.inner_annotation_value().await?));
                     }
                 }
                 self.expect(TokenType::RBracket, "] in annotation")?;
-                Ok(AnnotationValue::Json(JsonValue::Array(items)))
+                Ok(AnnotationValue::Json(JsonValue::Array(items.into())))
             }
             TokenType::LBrace => {
                 self.advance();
                 let mut m = BTreeMap::new();
                 if !self.at(TokenType::RBrace) {
-                    let (k, v) = self.parse_annotation_object_entry()?;
+                    let (k, v) = self.read_annotation_object_entry().await?;
                     m.insert(k, annotation_value_to_json(&v));
                     while self.at(TokenType::Comma) {
                         self.advance();
-                        let (k, v) = self.parse_annotation_object_entry()?;
+                        let (k, v) = self.read_annotation_object_entry().await?;
                         m.insert(k, annotation_value_to_json(&v));
                     }
                 }
                 self.expect(TokenType::RBrace, "} in annotation")?;
-                Ok(AnnotationValue::Json(JsonValue::Object(m)))
+                Ok(AnnotationValue::Json(JsonValue::Object(m.into())))
             }
             TokenType::Identifier
             | TokenType::DistributionName
@@ -1495,7 +1432,7 @@ impl Parser {
         }
     }
 
-    fn parse_annotation_object_entry(&mut self) -> Result<(String, AnnotationValue)> {
+    async fn read_annotation_object_entry(&mut self) -> Result<(String, AnnotationValue)> {
         let t = self.peek().clone();
         let key = match t.ty {
             TokenType::StringLiteral | TokenType::Identifier => {
@@ -1522,7 +1459,7 @@ impl Parser {
                 SourceSpan::new(nt.line, nt.col),
             ));
         }
-        let v = self.parse_annotation_value()?;
+        let v = self.inner_annotation_value().await?;
         Ok((key, v))
     }
 
@@ -1585,8 +1522,41 @@ impl Parser {
         Ok(Binding { name: name_tok.value, value })
     }
 
-    fn parse_schedule(&mut self) -> Result<ScheduleExpr> {
-        let mut base = self.parse_base_schedule()?;
+    /// Read a schedule from a function that is not part of the recursion.
+    pub(crate) fn parse_schedule(&mut self) -> Result<ScheduleExpr> {
+        let calls = self.calls.clone();
+        calls.run(self.read_schedule())
+    }
+
+    /// Read an annotation from a function that is not part of the recursion.
+    pub(crate) fn parse_annotation(&mut self) -> Result<Annotation> {
+        let calls = self.calls.clone();
+        calls.run(self.read_annotation())
+    }
+
+    /// Read an annotation value from a function that is not part of the
+    /// recursion.
+    fn parse_annotation_value(&mut self) -> Result<AnnotationValue> {
+        let calls = self.calls.clone();
+        calls.run(self.read_annotation_value())
+    }
+
+    /// Read a schedule inside another one.
+    async fn inner_schedule(&mut self) -> Result<ScheduleExpr> {
+        let mut inner = self.clone();
+        let call: Call<Result<ScheduleExpr>> = Box::pin(async move { inner.read_schedule().await });
+        self.calls.enter(call).await
+    }
+
+    /// Read an annotation value inside another one.
+    async fn inner_annotation_value(&mut self) -> Result<AnnotationValue> {
+        let mut inner = self.clone();
+        let call: Call<Result<AnnotationValue>> = Box::pin(async move { inner.read_annotation_value().await });
+        self.calls.enter(call).await
+    }
+
+    async fn read_schedule(&mut self) -> Result<ScheduleExpr> {
+        let mut base = self.read_base_schedule().await?;
         // Postfix LH.
         if self.at(TokenType::Lh) {
             let skip = self
@@ -1611,7 +1581,7 @@ impl Parser {
                 }
                 base = ScheduleExpr::LimitedHold(LimitedHold {
                     hold_duration: hv,
-                    inner: Box::new(base),
+                    inner: Nested::new(base),
                     time_unit: hu,
                 });
             }
@@ -1696,9 +1666,9 @@ impl Parser {
         if self.at(TokenType::At) {
             let mut anns = Vec::new();
             while self.at(TokenType::At) {
-                anns.push(self.parse_annotation()?);
+                anns.push(self.read_annotation().await?);
             }
-            base = ScheduleExpr::Annotated(Box::new(AnnotatedSchedule {
+            base = ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule {
                 expr: base,
                 annotations: anns,
             }));
@@ -1779,7 +1749,7 @@ impl Parser {
             )
         })?;
         Ok(ScheduleExpr::TimeoutWrapped(TimeoutWrapped {
-            inner: Box::new(inner),
+            inner: Nested::new(inner),
             timeout: Timeout {
                 duration,
                 duration_unit,
@@ -1850,24 +1820,24 @@ impl Parser {
             )
         })?;
         Ok(ScheduleExpr::ResponseCostWrapped(ResponseCostWrapped {
-            inner: Box::new(inner),
+            inner: Nested::new(inner),
             response_cost: ResponseCost { amount, unit },
         }))
     }
 
-    fn parse_base_schedule(&mut self) -> Result<ScheduleExpr> {
+    async fn read_base_schedule(&mut self) -> Result<ScheduleExpr> {
         let ty = self.peek().ty;
         match ty {
             TokenType::LParen => {
                 self.advance();
-                let e = self.parse_schedule()?;
+                let e = self.inner_schedule().await?;
                 self.expect(TokenType::RParen, "closing paren")?;
                 Ok(e)
             }
-            TokenType::Combinator => self.parse_compound(),
+            TokenType::Combinator => self.read_compound().await,
             TokenType::DrMod => self.parse_dr_mod(),
             TokenType::Pr => self.parse_pr_mod(),
-            TokenType::Repeat => self.parse_repeat_call(),
+            TokenType::Repeat => self.read_repeat_call().await,
             TokenType::ScheduleType => self.parse_atomic_or_second(),
             TokenType::Ext => {
                 let tok = self.advance();
@@ -1891,7 +1861,7 @@ impl Parser {
             }
             TokenType::Number => {
                 // `N*schedule` shorthand for Repeat.
-                self.parse_repeat_shorthand()
+                self.read_repeat_shorthand().await
             }
             TokenType::Identifier => {
                 let peek_val = self.peek().value.clone();
@@ -1922,7 +1892,7 @@ impl Parser {
                     return self.parse_pctl_schedule();
                 }
                 if next_is_lparen && (peek_val == "MTS" || peek_val == "GoNoGo") {
-                    return self.parse_trial_based();
+                    return self.read_trial_based().await;
                 }
                 // Respondent Tier A primitives dispatch through
                 // respondent_parser::try_parse_respondent.
@@ -1934,7 +1904,7 @@ impl Parser {
                     }
                 }
                 if self.dot_follows() {
-                    return self.parse_extension_call();
+                    return self.read_extension_call().await;
                 }
                 let tok = self.advance();
                 if self.at(TokenType::LParen) {
@@ -2061,7 +2031,7 @@ impl Parser {
         Ok((val, unit))
     }
 
-    fn parse_compound(&mut self) -> Result<ScheduleExpr> {
+    async fn read_compound(&mut self) -> Result<ScheduleExpr> {
         let tok = self.expect(TokenType::Combinator, "combinator")?;
         let combinator = if tok.value == "Interp" {
             Combinator::Interpolate
@@ -2075,7 +2045,7 @@ impl Parser {
         };
         self.expect(TokenType::LParen, "combinator opening paren")?;
         let mut components = Vec::new();
-        components.push(self.parse_schedule()?);
+        components.push(self.inner_schedule().await?);
         if !self.at(TokenType::Comma) {
             if self.at(TokenType::RParen) {
                 return Err(DslError::parse(
@@ -2161,7 +2131,7 @@ impl Parser {
                             self.advance();
                             self.expect(TokenType::RParen, "PUNISH closing paren")?;
                             self.expect(TokenType::Equals, "= after PUNISH(changeover)")?;
-                            let sched = self.parse_schedule()?;
+                            let sched = self.inner_schedule().await?;
                             if punish_changeover.is_some()
                                 || !punish_directional.is_empty()
                             {
@@ -2180,7 +2150,7 @@ impl Parser {
                                 let to_ref = self.parse_dir_ref()?;
                                 self.expect(TokenType::RParen, "PUNISH closing paren")?;
                                 self.expect(TokenType::Equals, "= after PUNISH(x->y)")?;
-                                let sched = self.parse_schedule()?;
+                                let sched = self.inner_schedule().await?;
                                 if first == to_ref {
                                     return Err(DslError::semantic(
                                         "PUNISH_SELF_REFERENCE",
@@ -2205,7 +2175,7 @@ impl Parser {
                             } else {
                                 self.expect(TokenType::RParen, "PUNISH closing paren")?;
                                 self.expect(TokenType::Equals, "= after PUNISH(N)")?;
-                                let sched = self.parse_schedule()?;
+                                let sched = self.inner_schedule().await?;
                                 punish_component.push((first, sched));
                             }
                         } else {
@@ -2366,7 +2336,7 @@ impl Parser {
                     SourceSpan::new(t.line, t.col),
                 ));
             } else {
-                components.push(self.parse_schedule()?);
+                components.push(self.inner_schedule().await?);
             }
         }
         self.expect(TokenType::RParen, "compound closing paren")?;
@@ -2539,9 +2509,9 @@ impl Parser {
                     m.insert("from".into(), dir_ref_to_json(&from));
                     m.insert("to".into(), dir_ref_to_json(&to));
                     m.insert("schedule".into(), expr_to_json(&sched));
-                    arr.push(JsonValue::Object(m));
+                    arr.push(JsonValue::Object(m.into()));
                 }
-                punish.insert("directional".into(), JsonValue::Array(arr));
+                punish.insert("directional".into(), JsonValue::Array(arr.into()));
             }
             if !punish_component.is_empty() {
                 let mut arr = Vec::with_capacity(punish_component.len());
@@ -2561,14 +2531,14 @@ impl Parser {
                     let mut m = BTreeMap::new();
                     m.insert("component".into(), dir_ref_to_json(&c));
                     m.insert("schedule".into(), expr_to_json(&sched));
-                    arr.push(JsonValue::Object(m));
+                    arr.push(JsonValue::Object(m.into()));
                 }
-                punish.insert("component".into(), JsonValue::Array(arr));
+                punish.insert("component".into(), JsonValue::Array(arr.into()));
             }
             params.insert(
                 "PUNISH".into(),
                 CombinatorParamValue::Punish(PunishParam {
-                    payload: JsonValue::Object(punish),
+                    payload: JsonValue::Object(punish.into()),
                 }),
             );
         }
@@ -2600,7 +2570,7 @@ impl Parser {
         let params = if params.is_empty() { None } else { Some(params) };
         Ok(ScheduleExpr::Compound(Compound {
             combinator,
-            components,
+            components: components.into(),
             params,
         }))
     }
@@ -2667,7 +2637,7 @@ impl Parser {
         }))
     }
 
-    fn parse_trial_based(&mut self) -> Result<ScheduleExpr> {
+    async fn read_trial_based(&mut self) -> Result<ScheduleExpr> {
         let name_tok = self.expect(TokenType::Identifier, "trial-based schedule name")?;
         let trial_type = name_tok.value.clone();
         self.expect(TokenType::LParen, "( after trial-based name")?;
@@ -2702,7 +2672,7 @@ impl Parser {
             self.expect(TokenType::Equals, "= after trial-based kwarg")?;
             match key_tok.value.as_str() {
                 "consequence" | "incorrect" | "falseAlarm" => {
-                    let sched = self.parse_schedule()?;
+                    let sched = self.inner_schedule().await?;
                     if matches!(sched, ScheduleExpr::Compound(_))
                         && matches!(key_tok.value.as_str(), "consequence" | "incorrect")
                     {
@@ -2722,7 +2692,7 @@ impl Parser {
                             SourceSpan::new(key_tok.line, key_tok.col),
                         ));
                     }
-                    params.insert(key_tok.value.clone(), TrialParam::Schedule(Box::new(sched)));
+                    params.insert(key_tok.value.clone(), TrialParam::Schedule(Nested::new(sched)));
                 }
                 "ITI" | "responseWindow" => {
                     let iti_code = if trial_type == "MTS" {
@@ -2852,17 +2822,17 @@ impl Parser {
                             "true" | "unlimited" => {
                                 let mut m = BTreeMap::new();
                                 m.insert("mode".into(), JsonValue::String("unlimited".into()));
-                                JsonValue::Object(m)
+                                JsonValue::Object(m.into())
                             }
                             "false" | "disabled" => {
                                 let mut m = BTreeMap::new();
                                 m.insert("mode".into(), JsonValue::String("disabled".into()));
-                                JsonValue::Object(m)
+                                JsonValue::Object(m.into())
                             }
                             "bounded" => {
                                 let mut m = BTreeMap::new();
                                 m.insert("mode".into(), JsonValue::String("bounded".into()));
-                                JsonValue::Object(m)
+                                JsonValue::Object(m.into())
                             }
                             _ => {
                                 return Err(DslError::semantic(
@@ -2889,7 +2859,7 @@ impl Parser {
                         let mut m = BTreeMap::new();
                         m.insert("mode".into(), JsonValue::String("bounded".into()));
                         m.insert("limit".into(), JsonValue::Int(n));
-                        JsonValue::Object(m)
+                        JsonValue::Object(m.into())
                     } else if vt.ty == TokenType::StringLiteral {
                         self.advance();
                         let mode_str = match vt.value.as_str() {
@@ -2905,7 +2875,7 @@ impl Parser {
                         };
                         let mut m = BTreeMap::new();
                         m.insert("mode".into(), JsonValue::String(mode_str));
-                        JsonValue::Object(m)
+                        JsonValue::Object(m.into())
                     } else {
                         return Err(DslError::parse(
                             format!("unexpected correction value: {:?} '{}'", vt.ty, vt.value),
@@ -2979,7 +2949,7 @@ impl Parser {
             if !params.contains_key("incorrect") && !params.contains_key("samples") {
                 params.insert(
                     "incorrect".into(),
-                    TrialParam::Schedule(Box::new(ScheduleExpr::Special(Special {
+                    TrialParam::Schedule(Nested::new(ScheduleExpr::Special(Special {
                         kind: SpecialKind::Ext,
                     }))),
                 );
@@ -3009,7 +2979,7 @@ impl Parser {
             if !params.contains_key("incorrect") {
                 params.insert(
                     "incorrect".into(),
-                    TrialParam::Schedule(Box::new(ScheduleExpr::Special(Special {
+                    TrialParam::Schedule(Nested::new(ScheduleExpr::Special(Special {
                         kind: SpecialKind::Ext,
                     }))),
                 );
@@ -3020,7 +2990,7 @@ impl Parser {
             if !params.contains_key("falseAlarm") {
                 let inherited = match params.get("incorrect") {
                     Some(TrialParam::Schedule(s)) => TrialParam::Schedule(s.clone()),
-                    _ => TrialParam::Schedule(Box::new(ScheduleExpr::Special(Special {
+                    _ => TrialParam::Schedule(Nested::new(ScheduleExpr::Special(Special {
                         kind: SpecialKind::Ext,
                     }))),
                 };
@@ -3833,7 +3803,7 @@ impl Parser {
         }))
     }
 
-    fn parse_repeat_call(&mut self) -> Result<ScheduleExpr> {
+    async fn read_repeat_call(&mut self) -> Result<ScheduleExpr> {
         self.expect(TokenType::Repeat, "Repeat")?;
         self.expect(TokenType::LParen, "Repeat opening paren")?;
         let num_tok = self.expect(TokenType::Number, "repeat count")?;
@@ -3856,13 +3826,13 @@ impl Parser {
             ));
         }
         self.expect(TokenType::Comma, ", after repeat count")?;
-        let inner = self.parse_schedule()?;
+        let inner = self.inner_schedule().await?;
         self.expect(TokenType::RParen, "Repeat closing paren")?;
         Ok(ScheduleExpr::Modifier(Modifier {
             kind: ModifierKind::Repeat,
             value: Some(count),
             time_unit: None,
-            inner: Some(Box::new(inner)),
+            inner: Some(Nested::new(inner)),
             pr_step: None,
             pr_start: None,
             pr_increment: None,
@@ -3875,7 +3845,7 @@ impl Parser {
         }))
     }
 
-    fn parse_repeat_shorthand(&mut self) -> Result<ScheduleExpr> {
+    async fn read_repeat_shorthand(&mut self) -> Result<ScheduleExpr> {
         // `N*schedule` is not supported by the current lexer (there is no `*`
         // token). Fixtures under `operant/algebra.json` instead use
         // parenthesised forms. Reject here until shorthand is added to the
@@ -3967,137 +3937,150 @@ pub fn collect_warnings(program: &Program) -> Vec<String> {
 }
 
 fn scan_trial_based_warnings(
-    expr: &ScheduleExpr,
+    root: &ScheduleExpr,
     has_stim_classes: bool,
     out: &mut Vec<String>,
 ) {
-    match expr {
-        ScheduleExpr::TrialBased(tb) => {
-            use crate::ast::TrialParam;
-            if tb.trial_type == "MTS" {
-                if let Some(TrialParam::Int(n)) = tb.params.get("comparisons") {
-                    if *n == 2 {
-                        push_unique(out, "MTS_TWO_COMPARISONS_WEAK");
-                    }
-                    if *n >= 10 {
-                        push_unique(out, "MTS_MANY_COMPARISONS");
-                    }
-                }
-                if let (Some(TrialParam::Float(iti)), Some(TrialParam::Str(u))) =
-                    (tb.params.get("ITI"), tb.params.get("ITI_unit"))
-                {
-                    let iti_seconds = match u.as_str() {
-                        "ms" => iti / 1000.0,
-                        "min" => iti * 60.0,
-                        _ => *iti,
-                    };
-                    if iti_seconds < 1.0 {
-                        push_unique(out, "MTS_SHORT_ITI");
-                    }
-                }
-                if let (Some(TrialParam::Float(lh)), Some(TrialParam::Str(u))) = (
-                    tb.params.get("limitedHold"),
-                    tb.params.get("limitedHoldUnit"),
-                ) {
-                    let lh_seconds = match u.as_str() {
-                        "ms" => lh / 1000.0,
-                        "min" => lh * 60.0,
-                        _ => *lh,
-                    };
-                    if lh_seconds > 300.0 {
-                        push_unique(out, "MTS_LONG_LH");
-                    }
-                }
-                if let (Some(TrialParam::Float(d)), Some(TrialParam::Str(u))) =
-                    (tb.params.get("delay"), tb.params.get("delay_unit"))
-                {
-                    let delay_seconds = match u.as_str() {
-                        "ms" => d / 1000.0,
-                        "min" => d * 60.0,
-                        _ => *d,
-                    };
-                    if delay_seconds > 30.0 {
-                        push_unique(out, "MTS_LONG_DELAY");
-                    }
-                    if delay_seconds > 0.0 && tb.params.contains_key("correction") {
-                        push_unique(out, "DMTS_WITH_CORRECTION");
-                    }
-                }
-                if matches!(
-                    tb.params.get("consequence"),
-                    Some(TrialParam::Schedule(s)) if matches!(s.as_ref(), ScheduleExpr::Special(sp) if matches!(sp.kind, SpecialKind::Ext))
-                ) {
-                    push_unique(out, "MTS_NO_REINFORCEMENT");
-                }
-                let mts_type = match tb.params.get("mts_type") {
-                    Some(TrialParam::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                if mts_type == "identity" && has_stim_classes {
-                    push_unique(out, "MTS_IDENTITY_WITH_CLASSES");
-                }
-                if mts_type == "arbitrary" && !has_stim_classes {
-                    push_unique(out, "MTS_ARBITRARY_WITHOUT_CLASSES");
-                }
-            }
-            if tb.trial_type == "GoNoGo" && tb.params.contains_key("limitedHold") {
-                push_unique(out, "GONOGO_LH_REDUNDANT");
-            }
-        }
-        ScheduleExpr::TimeoutWrapped(tw) => {
-            if matches!(
-                tw.inner.as_ref(),
-                ScheduleExpr::Special(s) if matches!(s.kind, SpecialKind::Ext)
-            ) {
-                push_unique(out, "TO_ON_EXT");
-            }
-            scan_trial_based_warnings(&tw.inner, has_stim_classes, out);
-        }
-        ScheduleExpr::Compound(c) => {
-            for comp in &c.components {
-                scan_trial_based_warnings(comp, has_stim_classes, out);
-            }
-        }
-        ScheduleExpr::LimitedHold(lh) => {
-            if let ScheduleExpr::TrialBased(tb) = lh.inner.as_ref() {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            ScheduleExpr::TrialBased(tb) => {
+                use crate::ast::TrialParam;
                 if tb.trial_type == "MTS" {
-                    let lh_seconds = match lh.time_unit.as_deref() {
-                        Some("ms") => lh.hold_duration / 1000.0,
-                        Some("min") => lh.hold_duration * 60.0,
-                        _ => lh.hold_duration,
+                    if let Some(TrialParam::Int(n)) = tb.params.get("comparisons") {
+                        if *n == 2 {
+                            push_unique(out, "MTS_TWO_COMPARISONS_WEAK");
+                        }
+                        if *n >= 10 {
+                            push_unique(out, "MTS_MANY_COMPARISONS");
+                        }
+                    }
+                    if let (Some(TrialParam::Float(iti)), Some(TrialParam::Str(u))) =
+                        (tb.params.get("ITI"), tb.params.get("ITI_unit"))
+                    {
+                        let iti_seconds = match u.as_str() {
+                            "ms" => iti / 1000.0,
+                            "min" => iti * 60.0,
+                            _ => *iti,
+                        };
+                        if iti_seconds < 1.0 {
+                            push_unique(out, "MTS_SHORT_ITI");
+                        }
+                    }
+                    if let (Some(TrialParam::Float(lh)), Some(TrialParam::Str(u))) = (
+                        tb.params.get("limitedHold"),
+                        tb.params.get("limitedHoldUnit"),
+                    ) {
+                        let lh_seconds = match u.as_str() {
+                            "ms" => lh / 1000.0,
+                            "min" => lh * 60.0,
+                            _ => *lh,
+                        };
+                        if lh_seconds > 300.0 {
+                            push_unique(out, "MTS_LONG_LH");
+                        }
+                    }
+                    if let (Some(TrialParam::Float(d)), Some(TrialParam::Str(u))) =
+                        (tb.params.get("delay"), tb.params.get("delay_unit"))
+                    {
+                        let delay_seconds = match u.as_str() {
+                            "ms" => d / 1000.0,
+                            "min" => d * 60.0,
+                            _ => *d,
+                        };
+                        if delay_seconds > 30.0 {
+                            push_unique(out, "MTS_LONG_DELAY");
+                        }
+                        if delay_seconds > 0.0 && tb.params.contains_key("correction") {
+                            push_unique(out, "DMTS_WITH_CORRECTION");
+                        }
+                    }
+                    if matches!(
+                        tb.params.get("consequence"),
+                        Some(TrialParam::Schedule(s)) if matches!(s.as_ref(), ScheduleExpr::Special(sp) if matches!(sp.kind, SpecialKind::Ext))
+                    ) {
+                        push_unique(out, "MTS_NO_REINFORCEMENT");
+                    }
+                    let mts_type = match tb.params.get("mts_type") {
+                        Some(TrialParam::Str(s)) => s.as_str(),
+                        _ => "",
                     };
-                    if lh_seconds > 300.0 {
-                        push_unique(out, "MTS_LONG_LH");
+                    if mts_type == "identity" && has_stim_classes {
+                        push_unique(out, "MTS_IDENTITY_WITH_CLASSES");
+                    }
+                    if mts_type == "arbitrary" && !has_stim_classes {
+                        push_unique(out, "MTS_ARBITRARY_WITHOUT_CLASSES");
                     }
                 }
-                if tb.trial_type == "GoNoGo" {
+                if tb.trial_type == "GoNoGo" && tb.params.contains_key("limitedHold") {
                     push_unique(out, "GONOGO_LH_REDUNDANT");
                 }
             }
-            scan_trial_based_warnings(&lh.inner, has_stim_classes, out);
-        }
-        ScheduleExpr::Modifier(m) => {
-            if let Some(inner) = &m.inner {
-                scan_trial_based_warnings(inner, has_stim_classes, out);
+            ScheduleExpr::TimeoutWrapped(tw) => {
+                if matches!(
+                    tw.inner.as_ref(),
+                    ScheduleExpr::Special(s) if matches!(s.kind, SpecialKind::Ext)
+                ) {
+                    push_unique(out, "TO_ON_EXT");
+                }
+                pending.push(&tw.inner);
             }
+            ScheduleExpr::Compound(c) => {
+                pending.extend(c.components.iter().rev());
+            }
+            ScheduleExpr::LimitedHold(lh) => {
+                if let ScheduleExpr::TrialBased(tb) = lh.inner.as_ref() {
+                    if tb.trial_type == "MTS" {
+                        let lh_seconds = match lh.time_unit.as_deref() {
+                            Some("ms") => lh.hold_duration / 1000.0,
+                            Some("min") => lh.hold_duration * 60.0,
+                            _ => lh.hold_duration,
+                        };
+                        if lh_seconds > 300.0 {
+                            push_unique(out, "MTS_LONG_LH");
+                        }
+                    }
+                    if tb.trial_type == "GoNoGo" {
+                        push_unique(out, "GONOGO_LH_REDUNDANT");
+                    }
+                }
+                pending.push(&lh.inner);
+            }
+            ScheduleExpr::Modifier(m) => {
+                if let Some(inner) = &m.inner {
+                    pending.push(inner);
+                }
+            }
+            ScheduleExpr::Annotated(boxed) => {
+                pending.push(&boxed.expr);
+            }
+            _ => {}
         }
-        ScheduleExpr::Annotated(boxed) => {
-            scan_trial_based_warnings(&boxed.expr, has_stim_classes, out);
-        }
-        _ => {}
     }
 }
 
-fn contains_response_cost(expr: &ScheduleExpr) -> bool {
-    match expr {
-        ScheduleExpr::ResponseCostWrapped(_) => true,
-        ScheduleExpr::Compound(c) => c.components.iter().any(contains_response_cost),
-        ScheduleExpr::Modifier(m) => m.inner.as_deref().map_or(false, contains_response_cost),
-        ScheduleExpr::LimitedHold(lh) => contains_response_cost(&lh.inner),
-        ScheduleExpr::TimeoutWrapped(tw) => contains_response_cost(&tw.inner),
-        ScheduleExpr::Annotated(boxed) => contains_response_cost(&boxed.expr),
-        _ => false,
+/// Whether `root` or a schedule inside it satisfies `hit`.
+fn any_schedule(root: &ScheduleExpr, hit: impl Fn(&ScheduleExpr) -> bool) -> bool {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        if hit(expr) {
+            return true;
+        }
+        match expr {
+            ScheduleExpr::Compound(c) => pending.extend(c.components.iter().rev()),
+            ScheduleExpr::Modifier(m) => pending.extend(m.inner.as_deref()),
+            ScheduleExpr::LimitedHold(lh) => pending.push(&lh.inner),
+            ScheduleExpr::TimeoutWrapped(tw) => pending.push(&tw.inner),
+            ScheduleExpr::ResponseCostWrapped(rw) => pending.push(&rw.inner),
+            ScheduleExpr::Annotated(a) => pending.push(&a.expr),
+            _ => {}
+        }
     }
+    false
+}
+
+fn contains_response_cost(expr: &ScheduleExpr) -> bool {
+    any_schedule(expr, |e| matches!(e, ScheduleExpr::ResponseCostWrapped(_)))
 }
 
 fn check_binding_refs(b: &Binding, prev: &[Binding]) -> Result<()> {
@@ -4123,39 +4106,40 @@ fn check_binding_refs(b: &Binding, prev: &[Binding]) -> Result<()> {
     Ok(())
 }
 
-fn collect_idents(expr: &ScheduleExpr, out: &mut Vec<String>) {
-    match expr {
-        ScheduleExpr::IdentifierRef(r) => {
-            if !out.iter().any(|x| x == &r.name) {
-                out.push(r.name.clone());
-            }
-        }
-        ScheduleExpr::Compound(c) => {
-            for comp in &c.components {
-                collect_idents(comp, out);
-            }
-        }
-        ScheduleExpr::Modifier(m) => {
-            if let Some(inner) = &m.inner {
-                collect_idents(inner, out);
-            }
-        }
-        ScheduleExpr::LimitedHold(lh) => collect_idents(&lh.inner, out),
-        ScheduleExpr::TimeoutWrapped(tw) => collect_idents(&tw.inner, out),
-        ScheduleExpr::ResponseCostWrapped(rw) => collect_idents(&rw.inner, out),
-        ScheduleExpr::Annotated(boxed) => collect_idents(&boxed.expr, out),
-        ScheduleExpr::ExtensionCall(call) => {
-            for value in call.args.iter().chain(call.params.values()) {
-                if let ExtensionValue::Schedule(inner) = value {
-                    collect_idents(inner, out);
+fn collect_idents(root: &ScheduleExpr, out: &mut Vec<String>) {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            ScheduleExpr::IdentifierRef(r) => {
+                if !out.iter().any(|x| x == &r.name) {
+                    out.push(r.name.clone());
                 }
             }
+            ScheduleExpr::Compound(c) => {
+                pending.extend(c.components.iter().rev());
+            }
+            ScheduleExpr::Modifier(m) => {
+                if let Some(inner) = &m.inner {
+                    pending.push(inner);
+                }
+            }
+            ScheduleExpr::LimitedHold(lh) => pending.push(&lh.inner),
+            ScheduleExpr::TimeoutWrapped(tw) => pending.push(&tw.inner),
+            ScheduleExpr::ResponseCostWrapped(rw) => pending.push(&rw.inner),
+            ScheduleExpr::Annotated(boxed) => pending.push(&boxed.expr),
+            ScheduleExpr::ExtensionCall(call) => {
+                for value in call.params.values().rev().chain(call.args.iter().rev()) {
+                    if let ExtensionValue::Schedule(inner) = value {
+                        pending.push(inner);
+                    }
+                }
+            }
+            ScheduleExpr::SecondOrder(so) => {
+                collect_slot_idents(&so.overall, out);
+                collect_slot_idents(&so.unit, out);
+            }
+            _ => {}
         }
-        ScheduleExpr::SecondOrder(so) => {
-            collect_slot_idents(&so.overall, out);
-            collect_slot_idents(&so.unit, out);
-        }
-        _ => {}
     }
 }
 
@@ -5092,34 +5076,35 @@ fn validate_annotation(a: &Annotation) -> Result<()> {
     Ok(())
 }
 
-fn validate_schedule_annotations(expr: &ScheduleExpr) -> Result<()> {
-    match expr {
-        ScheduleExpr::Annotated(boxed) => {
-            for a in &boxed.annotations {
-                validate_annotation_in_scope(a, false)?;
-                if a.keyword == "trial_mix" {
-                    validate_trial_mix(a, &boxed.expr)?;
+fn validate_schedule_annotations(root: &ScheduleExpr) -> Result<()> {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            ScheduleExpr::Annotated(boxed) => {
+                for a in &boxed.annotations {
+                    validate_annotation_in_scope(a, false)?;
+                    if a.keyword == "trial_mix" {
+                        validate_trial_mix(a, &boxed.expr)?;
+                    }
+                    if a.keyword == "components" {
+                        require_alternation(&boxed.expr)?;
+                    }
                 }
-                if a.keyword == "components" {
-                    require_alternation(&boxed.expr)?;
+                pending.push(&boxed.expr);
+            }
+            ScheduleExpr::Compound(c) => {
+                pending.extend(c.components.iter().rev());
+            }
+            ScheduleExpr::LimitedHold(lh) => pending.push(&lh.inner),
+            ScheduleExpr::Modifier(m) => {
+                if let Some(inner) = &m.inner {
+                    pending.push(inner);
                 }
             }
-            validate_schedule_annotations(&boxed.expr)?;
+            ScheduleExpr::TimeoutWrapped(tw) => pending.push(&tw.inner),
+            ScheduleExpr::ResponseCostWrapped(rw) => pending.push(&rw.inner),
+            _ => {}
         }
-        ScheduleExpr::Compound(c) => {
-            for comp in &c.components {
-                validate_schedule_annotations(comp)?;
-            }
-        }
-        ScheduleExpr::LimitedHold(lh) => validate_schedule_annotations(&lh.inner)?,
-        ScheduleExpr::Modifier(m) => {
-            if let Some(inner) = &m.inner {
-                validate_schedule_annotations(inner)?;
-            }
-        }
-        ScheduleExpr::TimeoutWrapped(tw) => validate_schedule_annotations(&tw.inner)?,
-        ScheduleExpr::ResponseCostWrapped(rw) => validate_schedule_annotations(&rw.inner)?,
-        _ => {}
     }
     Ok(())
 }
@@ -5127,21 +5112,12 @@ fn validate_schedule_annotations(expr: &ScheduleExpr) -> Result<()> {
 /// `@components` says how `Mult` or `Mix` presents its components, so it needs one of them.
 /// A `let` name is not expanded here, and is taken to be one.
 fn require_alternation(schedule: &ScheduleExpr) -> Result<()> {
-    fn found(expr: &ScheduleExpr) -> bool {
-        match expr {
-            ScheduleExpr::IdentifierRef(_) => true,
-            ScheduleExpr::Compound(c) => {
-                matches!(c.combinator, Combinator::Mult | Combinator::Mix) || c.components.iter().any(found)
-            }
-            ScheduleExpr::Annotated(a) => found(&a.expr),
-            ScheduleExpr::LimitedHold(lh) => found(&lh.inner),
-            ScheduleExpr::Modifier(m) => m.inner.as_deref().is_some_and(found),
-            ScheduleExpr::TimeoutWrapped(tw) => found(&tw.inner),
-            ScheduleExpr::ResponseCostWrapped(rw) => found(&rw.inner),
-            _ => false,
-        }
-    }
-    if found(schedule) {
+    let found = any_schedule(schedule, |e| match e {
+        ScheduleExpr::IdentifierRef(_) => true,
+        ScheduleExpr::Compound(c) => matches!(c.combinator, Combinator::Mult | Combinator::Mix),
+        _ => false,
+    });
+    if found {
         return Ok(());
     }
     Err(DslError::semantic(
@@ -5234,192 +5210,176 @@ fn is_stim_class_ann(a: &Annotation) -> bool {
 }
 
 fn schedule_has_stim_class(expr: &ScheduleExpr) -> bool {
-    match expr {
-        ScheduleExpr::Annotated(boxed) => {
-            boxed.annotations.iter().any(is_stim_class_ann)
-                || schedule_has_stim_class(&boxed.expr)
-        }
-        ScheduleExpr::Compound(c) => c.components.iter().any(schedule_has_stim_class),
-        ScheduleExpr::LimitedHold(lh) => schedule_has_stim_class(&lh.inner),
-        ScheduleExpr::Modifier(m) => m.inner.as_deref().map_or(false, schedule_has_stim_class),
-        ScheduleExpr::TimeoutWrapped(tw) => schedule_has_stim_class(&tw.inner),
-        ScheduleExpr::ResponseCostWrapped(rw) => schedule_has_stim_class(&rw.inner),
-        _ => false,
-    }
+    any_schedule(expr, |e| {
+        matches!(e, ScheduleExpr::Annotated(a) if a.annotations.iter().any(is_stim_class_ann))
+    })
 }
 
 fn contains_ratio_leaf(expr: &ScheduleExpr) -> bool {
-    use crate::enums::Domain;
-    match expr {
-        ScheduleExpr::Atomic(a) => a.schedule_type.domain == Domain::Ratio,
-        ScheduleExpr::Compound(c) => c.components.iter().any(contains_ratio_leaf),
-        ScheduleExpr::Modifier(m) => m.inner.as_deref().map_or(false, contains_ratio_leaf),
-        ScheduleExpr::LimitedHold(lh) => contains_ratio_leaf(&lh.inner),
-        ScheduleExpr::TimeoutWrapped(tw) => contains_ratio_leaf(&tw.inner),
-        ScheduleExpr::ResponseCostWrapped(rw) => contains_ratio_leaf(&rw.inner),
-        ScheduleExpr::Annotated(boxed) => contains_ratio_leaf(&boxed.expr),
-        _ => false,
-    }
+    any_schedule(expr, |e| {
+        matches!(e, ScheduleExpr::Atomic(a) if a.schedule_type.domain == Domain::Ratio)
+    })
 }
 
-fn scan_warnings(expr: &ScheduleExpr, out: &mut Vec<String>) {
-    match expr {
-        ScheduleExpr::Atomic(a) => {
-            use crate::enums::Domain;
-            if matches!(a.schedule_type.domain, Domain::Interval | Domain::Time)
-                && a.time_unit.is_none()
-            {
-                push_unique(out, "MISSING_TIME_UNIT");
-            }
-        }
-        ScheduleExpr::Compound(c) => {
-            use crate::enums::Combinator;
-            if c.combinator == Combinator::Conc {
-                let has_cod = c
-                    .params
-                    .as_ref()
-                    .map_or(false, |p| p.contains_key("COD"));
-                if !has_cod {
-                    push_unique(out, "MISSING_COD");
+fn scan_warnings(root: &ScheduleExpr, out: &mut Vec<String>) {
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            ScheduleExpr::Atomic(a) => {
+                use crate::enums::Domain;
+                if matches!(a.schedule_type.domain, Domain::Interval | Domain::Time)
+                    && a.time_unit.is_none()
+                {
+                    push_unique(out, "MISSING_TIME_UNIT");
                 }
-                if let Some(params) = &c.params {
-                    if let Some(CombinatorParamValue::Directional(dcod)) =
-                        params.get("COD")
-                    {
-                        let all_same_value = dcod
-                            .directional
-                            .windows(2)
-                            .all(|pair| pair[0].value == pair[1].value);
-                        if dcod.base.is_none()
-                            && !dcod.directional.is_empty()
-                            && all_same_value
+            }
+            ScheduleExpr::Compound(c) => {
+                use crate::enums::Combinator;
+                if c.combinator == Combinator::Conc {
+                    let has_cod = c
+                        .params
+                        .as_ref()
+                        .map_or(false, |p| p.contains_key("COD"));
+                    if !has_cod {
+                        push_unique(out, "MISSING_COD");
+                    }
+                    if let Some(params) = &c.params {
+                        if let Some(CombinatorParamValue::Directional(dcod)) =
+                            params.get("COD")
                         {
-                            push_unique(out, "REDUNDANT_DIRECTIONAL_COD");
+                            let all_same_value = dcod
+                                .directional
+                                .windows(2)
+                                .all(|pair| pair[0].value == pair[1].value);
+                            if dcod.base.is_none()
+                                && !dcod.directional.is_empty()
+                                && all_same_value
+                            {
+                                push_unique(out, "REDUNDANT_DIRECTIONAL_COD");
+                            }
+                        }
+                    }
+                }
+                if c.combinator == Combinator::Interpolate {
+                    if let Some(params) = &c.params {
+                        if params.contains_key("count") && !params.contains_key("onset") {
+                            push_unique(out, "MISSING_INTERPOLATE_ONSET");
+                        }
+                    }
+                }
+                pending.extend(c.components.iter().rev());
+            }
+            ScheduleExpr::LimitedHold(lh) => {
+                use crate::enums::Domain;
+                if let ScheduleExpr::Atomic(a) = lh.inner.as_ref() {
+                    if a.schedule_type.domain == Domain::Ratio {
+                        push_unique(out, "VACUOUS_LH_RATIO");
+                    }
+                }
+                pending.push(&lh.inner);
+            }
+            ScheduleExpr::Modifier(m) => {
+                // DR modifiers (DRL/DRH/DRO) carry a time value and warn when
+                // the time unit is omitted.
+                if matches!(
+                    m.kind,
+                    crate::ast::ModifierKind::Drl
+                        | crate::ast::ModifierKind::Drh
+                        | crate::ast::ModifierKind::Dro
+                ) && m.value.is_some()
+                    && m.time_unit.is_none()
+                {
+                    push_unique(out, "MISSING_TIME_UNIT");
+                }
+                // Pctl rank / window heuristics.
+                if m.kind == crate::ast::ModifierKind::Pctl {
+                    if let Some(r) = m.pctl_rank {
+                        if r == 0 || r == 100 {
+                            push_unique(out, "PCTL_EXTREME_RANK");
+                        }
+                    }
+                    if let Some(w) = m.pctl_window {
+                        if w < 5 {
+                            push_unique(out, "PCTL_SMALL_WINDOW");
+                        }
+                        if w > 100 {
+                            push_unique(out, "PCTL_LARGE_WINDOW");
+                        }
+                    }
+                }
+                if let Some(inner) = &m.inner {
+                    pending.push(inner);
+                }
+            }
+            ScheduleExpr::AdjustingSchedule(adj) => {
+                if adj.adj_target == "delay" {
+                    if adj.adj_min.is_none() && adj.adj_max.is_none() {
+                        push_unique(out, "ADJ_UNBOUNDED_DELAY");
+                    }
+                    if let Some(m) = &adj.adj_min {
+                        if m.value == 0.0 {
+                            push_unique(out, "ADJ_ZERO_MIN_DELAY");
+                        }
+                    }
+                }
+                if adj.adj_step.value > adj.adj_start.value {
+                    push_unique(out, "ADJ_LARGE_STEP");
+                }
+                if adj.adj_target == "ratio" {
+                    if let Some(mn) = &adj.adj_min {
+                        if mn.value < 1.0 {
+                            push_unique(out, "ADJ_SUBUNIT_RATIO");
                         }
                     }
                 }
             }
-            if c.combinator == Combinator::Interpolate {
-                if let Some(params) = &c.params {
-                    if params.contains_key("count") && !params.contains_key("onset") {
-                        push_unique(out, "MISSING_INTERPOLATE_ONSET");
+            ScheduleExpr::InterlockingSchedule(il) => {
+                if il.interlock_r0 == 1 {
+                    push_unique(out, "INTERLOCK_TRIVIAL_RATIO");
+                }
+                if il.interlock_r0 > 500 {
+                    push_unique(out, "INTERLOCK_LARGE_RATIO");
+                }
+            }
+            ScheduleExpr::SecondOrder(_) => {
+                // Second-order schedules are canonically used with a brief
+                // conditioned-reinforcer scope; emit MISSING_BRIEF when no
+                // matching annotation context is available.
+                push_unique(out, "MISSING_BRIEF");
+            }
+            ScheduleExpr::TimeoutWrapped(tw) => pending.push(&tw.inner),
+            ScheduleExpr::ResponseCostWrapped(rw) => pending.push(&rw.inner),
+            ScheduleExpr::Annotated(boxed) => pending.push(&boxed.expr),
+            ScheduleExpr::AversiveSchedule(av) => {
+                let ssi = aversive_seconds(av, "SSI");
+                let rsi = aversive_seconds(av, "RSI");
+                if let (Some(ssi), Some(rsi)) = (ssi, rsi) {
+                    if rsi > ssi {
+                        push_unique(out, "RSI_EXCEEDS_SSI");
+                    }
+                }
+                if matches!(av.kind, crate::ast::AversiveKind::Escape) {
+                    let safe = aversive_seconds(av, "SafeDuration");
+                    let max_shock = aversive_seconds(av, "MaxShock");
+                    if max_shock.is_none() {
+                        push_unique(out, "MISSING_ESCAPE_MAXSHOCK");
+                    }
+                    if let (Some(s), Some(m)) = (safe, max_shock) {
+                        if m <= s {
+                            push_unique(out, "ESCAPE_MAX_TOO_SHORT");
+                        }
                     }
                 }
             }
-            for comp in &c.components {
-                scan_warnings(comp, out);
-            }
+            _ => {}
         }
-        ScheduleExpr::LimitedHold(lh) => {
-            use crate::enums::Domain;
-            if let ScheduleExpr::Atomic(a) = lh.inner.as_ref() {
-                if a.schedule_type.domain == Domain::Ratio {
-                    push_unique(out, "VACUOUS_LH_RATIO");
-                }
-            }
-            scan_warnings(&lh.inner, out);
-        }
-        ScheduleExpr::Modifier(m) => {
-            // DR modifiers (DRL/DRH/DRO) carry a time value and warn when
-            // the time unit is omitted.
-            if matches!(
-                m.kind,
-                crate::ast::ModifierKind::Drl
-                    | crate::ast::ModifierKind::Drh
-                    | crate::ast::ModifierKind::Dro
-            ) && m.value.is_some()
-                && m.time_unit.is_none()
-            {
-                push_unique(out, "MISSING_TIME_UNIT");
-            }
-            // Pctl rank / window heuristics.
-            if m.kind == crate::ast::ModifierKind::Pctl {
-                if let Some(r) = m.pctl_rank {
-                    if r == 0 || r == 100 {
-                        push_unique(out, "PCTL_EXTREME_RANK");
+        // Lag heuristic.
+        if let ScheduleExpr::Modifier(m) = expr {
+            if m.kind == crate::ast::ModifierKind::Lag {
+                if let Some(v) = m.value {
+                    if v >= 51.0 {
+                        push_unique(out, "LAG_LARGE_N");
                     }
-                }
-                if let Some(w) = m.pctl_window {
-                    if w < 5 {
-                        push_unique(out, "PCTL_SMALL_WINDOW");
-                    }
-                    if w > 100 {
-                        push_unique(out, "PCTL_LARGE_WINDOW");
-                    }
-                }
-            }
-            if let Some(inner) = &m.inner {
-                scan_warnings(inner, out);
-            }
-        }
-        ScheduleExpr::AdjustingSchedule(adj) => {
-            if adj.adj_target == "delay" {
-                if adj.adj_min.is_none() && adj.adj_max.is_none() {
-                    push_unique(out, "ADJ_UNBOUNDED_DELAY");
-                }
-                if let Some(m) = &adj.adj_min {
-                    if m.value == 0.0 {
-                        push_unique(out, "ADJ_ZERO_MIN_DELAY");
-                    }
-                }
-            }
-            if adj.adj_step.value > adj.adj_start.value {
-                push_unique(out, "ADJ_LARGE_STEP");
-            }
-            if adj.adj_target == "ratio" {
-                if let Some(mn) = &adj.adj_min {
-                    if mn.value < 1.0 {
-                        push_unique(out, "ADJ_SUBUNIT_RATIO");
-                    }
-                }
-            }
-        }
-        ScheduleExpr::InterlockingSchedule(il) => {
-            if il.interlock_r0 == 1 {
-                push_unique(out, "INTERLOCK_TRIVIAL_RATIO");
-            }
-            if il.interlock_r0 > 500 {
-                push_unique(out, "INTERLOCK_LARGE_RATIO");
-            }
-        }
-        ScheduleExpr::SecondOrder(_) => {
-            // Second-order schedules are canonically used with a brief
-            // conditioned-reinforcer scope; emit MISSING_BRIEF when no
-            // matching annotation context is available.
-            push_unique(out, "MISSING_BRIEF");
-        }
-        ScheduleExpr::TimeoutWrapped(tw) => scan_warnings(&tw.inner, out),
-        ScheduleExpr::ResponseCostWrapped(rw) => scan_warnings(&rw.inner, out),
-        ScheduleExpr::Annotated(boxed) => scan_warnings(&boxed.expr, out),
-        ScheduleExpr::AversiveSchedule(av) => {
-            let ssi = aversive_seconds(av, "SSI");
-            let rsi = aversive_seconds(av, "RSI");
-            if let (Some(ssi), Some(rsi)) = (ssi, rsi) {
-                if rsi > ssi {
-                    push_unique(out, "RSI_EXCEEDS_SSI");
-                }
-            }
-            if matches!(av.kind, crate::ast::AversiveKind::Escape) {
-                let safe = aversive_seconds(av, "SafeDuration");
-                let max_shock = aversive_seconds(av, "MaxShock");
-                if max_shock.is_none() {
-                    push_unique(out, "MISSING_ESCAPE_MAXSHOCK");
-                }
-                if let (Some(s), Some(m)) = (safe, max_shock) {
-                    if m <= s {
-                        push_unique(out, "ESCAPE_MAX_TOO_SHORT");
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    // Lag heuristic.
-    if let ScheduleExpr::Modifier(m) = expr {
-        if m.kind == crate::ast::ModifierKind::Lag {
-            if let Some(v) = m.value {
-                if v >= 51.0 {
-                    push_unique(out, "LAG_LARGE_N");
                 }
             }
         }
@@ -5463,9 +5423,12 @@ pub fn expand_bindings(program: Program) -> Program {
         .collect();
     let schedule = match program.schedule {
         ProgramSchedule::Operant(expr) => {
-            let mut visiting: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
-            ProgramSchedule::Operant(expand_schedule(expr, &env, &mut visiting))
+            let expansion = Expansion {
+                env: Rc::new(env),
+                visiting: Rc::default(),
+                calls: Trampoline::default(),
+            };
+            ProgramSchedule::Operant(expansion.calls.run(expansion.schedule(expr)))
         }
         other => other,
     };
@@ -5478,73 +5441,87 @@ pub fn expand_bindings(program: Program) -> Program {
     }
 }
 
-fn expand_schedule(
-    expr: ScheduleExpr,
-    env: &BTreeMap<String, ScheduleExpr>,
-    visiting: &mut std::collections::BTreeSet<String>,
-) -> ScheduleExpr {
-    match expr {
-        ScheduleExpr::IdentifierRef(r) => {
-            if visiting.contains(&r.name) {
-                return ScheduleExpr::IdentifierRef(r);
-            }
-            match env.get(&r.name) {
-                Some(replacement) => {
-                    visiting.insert(r.name.clone());
-                    let out = expand_schedule(replacement.clone(), env, visiting);
-                    visiting.remove(&r.name);
-                    out
+/// Replaces names by what they are bound to.
+#[derive(Clone)]
+struct Expansion {
+    env: Rc<BTreeMap<String, ScheduleExpr>>,
+    /// The names that are being replaced around the current schedule.
+    visiting: Rc<RefCell<BTreeSet<String>>>,
+    calls: Trampoline,
+}
+
+impl Expansion {
+    /// Expand a schedule inside another one.
+    async fn inner(&self, expr: ScheduleExpr) -> ScheduleExpr {
+        let expansion = self.clone();
+        let call: Call<ScheduleExpr> = Box::pin(async move { expansion.schedule(expr).await });
+        self.calls.enter(call).await
+    }
+
+    async fn schedule(&self, expr: ScheduleExpr) -> ScheduleExpr {
+        match expr {
+            ScheduleExpr::IdentifierRef(r) => {
+                if self.visiting.borrow().contains(&r.name) {
+                    return ScheduleExpr::IdentifierRef(r);
                 }
-                None => ScheduleExpr::IdentifierRef(r),
-            }
-        }
-        ScheduleExpr::Compound(mut c) => {
-            c.components = c
-                .components
-                .into_iter()
-                .map(|comp| expand_schedule(comp, env, visiting))
-                .collect();
-            ScheduleExpr::Compound(c)
-        }
-        ScheduleExpr::Modifier(mut m) => {
-            if let Some(inner) = m.inner.take() {
-                m.inner = Some(Box::new(expand_schedule(*inner, env, visiting)));
-            }
-            ScheduleExpr::Modifier(m)
-        }
-        ScheduleExpr::LimitedHold(mut lh) => {
-            lh.inner = Box::new(expand_schedule(*lh.inner, env, visiting));
-            ScheduleExpr::LimitedHold(lh)
-        }
-        ScheduleExpr::SecondOrder(so) => {
-            let overall = resolve_slot(so.overall, env);
-            let unit = resolve_slot(so.unit, env);
-            ScheduleExpr::SecondOrder(SecondOrder { overall, unit })
-        }
-        ScheduleExpr::TimeoutWrapped(mut tw) => {
-            tw.inner = Box::new(expand_schedule(*tw.inner, env, visiting));
-            ScheduleExpr::TimeoutWrapped(tw)
-        }
-        ScheduleExpr::ExtensionCall(mut call) => {
-            for value in call.args.iter_mut().chain(call.params.values_mut()) {
-                if let ExtensionValue::Schedule(inner) = value {
-                    **inner = expand_schedule((**inner).clone(), env, visiting);
+                match self.env.get(&r.name) {
+                    Some(replacement) => {
+                        self.visiting.borrow_mut().insert(r.name.clone());
+                        let out = self.inner(replacement.clone()).await;
+                        self.visiting.borrow_mut().remove(&r.name);
+                        out
+                    }
+                    None => ScheduleExpr::IdentifierRef(r),
                 }
             }
-            ScheduleExpr::ExtensionCall(call)
+            ScheduleExpr::Compound(mut c) => {
+                let mut components = Vec::with_capacity(c.components.len());
+                for component in c.components {
+                    components.push(self.inner(component).await);
+                }
+                c.components = components.into();
+                ScheduleExpr::Compound(c)
+            }
+            ScheduleExpr::Modifier(mut m) => {
+                if let Some(inner) = m.inner.take() {
+                    m.inner = Some(Nested::new(self.inner(inner.into_inner()).await));
+                }
+                ScheduleExpr::Modifier(m)
+            }
+            ScheduleExpr::LimitedHold(mut lh) => {
+                lh.inner = Nested::new(self.inner(lh.inner.into_inner()).await);
+                ScheduleExpr::LimitedHold(lh)
+            }
+            ScheduleExpr::SecondOrder(so) => {
+                let overall = resolve_slot(so.overall, &self.env);
+                let unit = resolve_slot(so.unit, &self.env);
+                ScheduleExpr::SecondOrder(SecondOrder { overall, unit })
+            }
+            ScheduleExpr::TimeoutWrapped(mut tw) => {
+                tw.inner = Nested::new(self.inner(tw.inner.into_inner()).await);
+                ScheduleExpr::TimeoutWrapped(tw)
+            }
+            ScheduleExpr::ExtensionCall(mut call) => {
+                for value in call.args.iter_mut().chain(call.params.values_mut()) {
+                    if let ExtensionValue::Schedule(inner) = value {
+                        **inner = self.inner((**inner).clone()).await;
+                    }
+                }
+                ScheduleExpr::ExtensionCall(call)
+            }
+            ScheduleExpr::ResponseCostWrapped(mut rw) => {
+                rw.inner = Nested::new(self.inner(rw.inner.into_inner()).await);
+                ScheduleExpr::ResponseCostWrapped(rw)
+            }
+            ScheduleExpr::Annotated(boxed) => {
+                let AnnotatedSchedule { expr, annotations } = boxed.into_inner();
+                ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule {
+                    expr: self.inner(expr).await,
+                    annotations,
+                }))
+            }
+            other => other,
         }
-        ScheduleExpr::ResponseCostWrapped(mut rw) => {
-            rw.inner = Box::new(expand_schedule(*rw.inner, env, visiting));
-            ScheduleExpr::ResponseCostWrapped(rw)
-        }
-        ScheduleExpr::Annotated(boxed) => {
-            let AnnotatedSchedule { expr, annotations } = *boxed;
-            ScheduleExpr::Annotated(Box::new(AnnotatedSchedule {
-                expr: expand_schedule(expr, env, visiting),
-                annotations,
-            }))
-        }
-        other => other,
     }
 }
 
@@ -5578,7 +5555,7 @@ fn parse_schedule_template(
     let (line, col) = tokens.last().map_or((1, 1), |t| (t.line, t.col));
     tokens.push(Token::new(TokenType::Eof, "", line, col));
     let mut sub = Parser::new(tokens);
-    sub.imports = imports.clone();
+    sub.imports = Rc::new(imports.clone());
     let schedule = sub.parse_schedule()?;
     sub.skip_newlines();
     let mut trailing = Vec::new();
@@ -5597,11 +5574,14 @@ fn parse_schedule_template(
         return Ok(schedule);
     }
     let (expr, mut annotations) = match schedule {
-        ScheduleExpr::Annotated(boxed) => (boxed.expr, boxed.annotations),
+        ScheduleExpr::Annotated(boxed) => {
+            let inner = boxed.into_inner();
+            (inner.expr, inner.annotations)
+        }
         other => (other, Vec::new()),
     };
     annotations.extend(trailing);
-    Ok(ScheduleExpr::Annotated(Box::new(AnnotatedSchedule { expr, annotations })))
+    Ok(ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule { expr, annotations })))
 }
 
 /// No two phases have the same label, generated phases and clones included.

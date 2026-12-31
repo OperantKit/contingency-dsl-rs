@@ -1,6 +1,7 @@
 //! Boundaries of the T-τ conversions that the cases in
 //! `conformance/representations/t-tau/` do not reach.
 
+use contingency_dsl::nested::Nested;
 use contingency_dsl::ast::{
     AnnotatedSchedule, Annotation, AnnotationValue, Atomic, ProgramSchedule, ScheduleExpr,
     ScheduleType,
@@ -30,7 +31,7 @@ fn pellet() -> Annotation {
 }
 
 fn annotated(expr: ScheduleExpr, annotations: Vec<Annotation>) -> ScheduleExpr {
-    ScheduleExpr::Annotated(Box::new(AnnotatedSchedule { expr, annotations }))
+    ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule { expr, annotations }))
 }
 
 fn parsed(source: &str) -> ScheduleExpr {

@@ -36,6 +36,7 @@
 //!    / `expected_sessions_per_phase` / `expected_clone_annotations` /
 //!    `expected_advance` must expand to those phases.
 
+use contingency_dsl::nested::Nested;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -326,7 +327,7 @@ fn schedule_from_json(v: &JsonV) -> Option<ScheduleExpr> {
     if annotations.is_empty() {
         return Some(expr);
     }
-    Some(ScheduleExpr::Annotated(Box::new(AnnotatedSchedule { expr, annotations })))
+    Some(ScheduleExpr::Annotated(Nested::new(AnnotatedSchedule { expr, annotations })))
 }
 
 fn params_from_json(v: &JsonV) -> Option<Result<TTauParams, TTauError>> {

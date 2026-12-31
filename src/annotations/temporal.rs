@@ -227,7 +227,7 @@ mod tests {
         let a = ann(
             "warmup",
             None,
-            &[("duration", AnnotationValue::Json(JsonValue::Object(obj)))],
+            &[("duration", AnnotationValue::Json(JsonValue::Object(obj.into())))],
         );
         let d = TemporalExtension.validate(&[a]);
         assert!(d.is_empty());
