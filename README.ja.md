@@ -75,7 +75,8 @@ echo 'Conc(VI 30-s, VI 60-s, COD=2-s)' | cargo run --quiet -- check -
 ## 境界
 
 - スケジュールを実行しない。
-- 入れ子の深さを制限しない。極端に深い入れ子はスタックを使い果たし、プロセスを終了させる。信頼できない入力は、渡す前に深さを制限する。
+- 同時に開いてよい括弧は 200 個までである。contingency-dsl-py と同じ上限で、越えた入力は位置つきの `ParseError` となる。WebAssembly 向けの debug ビルドでは、それより手前でスタックが尽きる。
+- `let` 束縛の連鎖の長さは制限しない。`expand_bindings` と `collect_warnings` は連鎖の長さだけ入れ子になり、数百の連鎖はスタックを使い果たしうる。
 - 一部の入力を contingency-dsl-py より厳しく扱う。[違い](docs/ja/conformance.md)
 
 ## 位置

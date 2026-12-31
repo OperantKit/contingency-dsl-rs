@@ -75,7 +75,8 @@ echo 'Conc(VI 30-s, VI 60-s, COD=2-s)' | cargo run --quiet -- check -
 ## Scope
 
 - Schedules are not executed.
-- The depth of nesting is not limited. Extreme nesting exhausts the stack and ends the process, so the depth of untrusted input must be limited before it is passed in.
+- At most 200 brackets may be open at once, as in contingency-dsl-py. Deeper input is a `ParseError` with its position. In a debug build for WebAssembly the stack ends earlier.
+- The length of a chain of `let` bindings is not limited. `expand_bindings` and `collect_warnings` nest as deep as the chain, and a chain of hundreds can exhaust the stack.
 - Some input is treated more strictly than in contingency-dsl-py. [Differences](docs/en/conformance.md)
 
 ## Position

@@ -90,12 +90,89 @@ pub fn parse_top_level(source: &str) -> Result<TopLevel> {
             return Err(e);
         }
     };
+    let depth = nesting_depth(&tokens)?;
+    if depth <= DEPTH_ON_CALLER_STACK {
+        return parse_tokens(tokens);
+    }
+    parse_tokens_on_large_stack(tokens)
+}
+
+/// Largest number of brackets `(`, `[`, `{` that may be open at once; the
+/// Python parser has the same limit.
+pub const MAX_NESTING_DEPTH: usize = 200;
+
+/// The parser is recursive, and in an unoptimised build one level can take
+/// tens of kilobytes. Up to this depth the stack of the caller is enough.
+const DEPTH_ON_CALLER_STACK: usize = 8;
+
+/// Enough for [`MAX_NESTING_DEPTH`] levels in an unoptimised build. The
+/// system commits only the pages that are used.
+#[cfg(not(target_family = "wasm"))]
+const LARGE_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// The largest number of brackets open at once, whichever kind closes which:
+/// the parser itself reports a mismatch.
+///
+/// # Errors
+///
+/// At the bracket that opens level `MAX_NESTING_DEPTH + 1`.
+fn nesting_depth(tokens: &[Token]) -> Result<usize> {
+    let (mut open, mut deepest) = (0usize, 0usize);
+    for token in tokens {
+        match token.ty {
+            TokenType::LParen | TokenType::LBracket | TokenType::LBrace => {
+                open += 1;
+                if open > MAX_NESTING_DEPTH {
+                    return Err(DslError::parse(
+                        format!(
+                            "nesting depth exceeds the limit of {MAX_NESTING_DEPTH} \
+                             open brackets ('(', '[', '{{')"
+                        ),
+                        token.span(),
+                    ));
+                }
+                deepest = deepest.max(open);
+            }
+            TokenType::RParen | TokenType::RBracket | TokenType::RBrace => {
+                open = open.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(deepest)
+}
+
+fn parse_tokens(tokens: Vec<Token>) -> Result<TopLevel> {
     let mut p = Parser::new(tokens);
     match (p.parse_top_level(), p.problem) {
         (Err(e), _) if e.kind != DslErrorKind::Semantic => Err(e),
         (_, Some(problem)) => Err(problem),
         (parsed, None) => parsed,
     }
+}
+
+/// Parse on a thread of its own, so that the depth that can be read does not
+/// depend on the stack of the caller.
+#[cfg(not(target_family = "wasm"))]
+fn parse_tokens_on_large_stack(tokens: Vec<Token>) -> Result<TopLevel> {
+    let parser = std::thread::Builder::new()
+        .name("contingency-dsl-parser".into())
+        .stack_size(LARGE_STACK_BYTES)
+        .spawn(move || parse_tokens(tokens));
+    match parser.map(std::thread::JoinHandle::join) {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(e) => Err(DslError::parse(
+            format!("no thread could be started to read the nested input: {e}"),
+            SourceSpan::new(1, 1),
+        )),
+    }
+}
+
+/// WebAssembly has no threads to start.
+#[cfg(target_family = "wasm")]
+fn parse_tokens_on_large_stack(tokens: Vec<Token>) -> Result<TopLevel> {
+    parse_tokens(tokens)
 }
 
 pub struct Parser {
