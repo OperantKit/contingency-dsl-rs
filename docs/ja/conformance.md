@@ -58,8 +58,7 @@
   スケジュール自体の検査は、読みながら行う。`metric` は、仕様の名前と
   contingency-dsl-py が登録している名前 (`accuracy`、`avoidance_rate`、`iri`、
   `irt`、`latency`、`rate`、`reinforcers`、`sessions`) を受け取る。
-  contingency-dsl-py は、これらの問題の多くを `ParseError` にする。また、
-  比較演算子・window の単位・引数のどれかが無い `criterion(...)` を受理するが、
+  contingency-dsl-py は、比較演算子・window の単位・引数のどれかが無い `criterion(...)` を受理するが、
   この crate は拒否する
 - **Composed** — autoshape、omission、two-process-theory、
   conditioned-suppression、pit

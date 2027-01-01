@@ -73,28 +73,7 @@ pub fn parse(source: &str) -> Result<Program> {
 }
 
 pub fn parse_top_level(source: &str) -> Result<TopLevel> {
-    let tokens = match tokenize(source) {
-        Ok(t) => t,
-        Err(e) => {
-            // Heuristic: a lex error inside a trial-based-followed-by-DR-modifier
-            // pattern surfaces as TRIAL_BASED_MODIFIER_INCOMPATIBLE so the
-            // offending `DRH10/60s`-style suffix carries the domain-specific
-            // diagnostic rather than the low-level lexer message.
-            if matches!(e.kind, DslErrorKind::Lex)
-                && (source.contains("MTS(") || source.contains("GoNoGo("))
-                && (source.contains(") DRH")
-                    || source.contains(") DRL")
-                    || source.contains(") DRO"))
-            {
-                return Err(DslError::semantic(
-                    "TRIAL_BASED_MODIFIER_INCOMPATIBLE: DR modifier cannot follow a trial-based schedule",
-                    e.span.unwrap_or(SourceSpan::new(1, 1)),
-                ));
-            }
-            return Err(e);
-        }
-    };
-    parse_tokens(tokens)
+    parse_tokens(tokenize(source)?)
 }
 
 fn parse_tokens(tokens: Vec<Token>) -> Result<TopLevel> {
@@ -1630,7 +1609,12 @@ impl Parser {
         // Trailing modifier tokens after a trial-based schedule are
         // incompatible; surface a typed semantic error rather than a
         // generic "unexpected token" parse error.
-        if matches!(base, ScheduleExpr::TrialBased(_))
+        // On the same line only: after `let a = MTS(...)`, the next line is
+        // another expression.
+        let pos = self.pos.get();
+        let same_line = pos > 0 && self.tokens[pos - 1].line == self.peek().line;
+        if same_line
+            && matches!(base, ScheduleExpr::TrialBased(_))
             && matches!(
                 self.peek().ty,
                 TokenType::DrMod | TokenType::Pr | TokenType::Repeat
@@ -1645,7 +1629,10 @@ impl Parser {
                 SourceSpan::new(t.line, t.col),
             ));
         }
-        if matches!(base, ScheduleExpr::TrialBased(_)) && self.at(TokenType::Identifier) {
+        if same_line
+            && matches!(base, ScheduleExpr::TrialBased(_))
+            && self.at(TokenType::Identifier)
+        {
             let v = self.peek().value.clone();
             let is_modifier_ident = matches!(
                 v.as_str(),
@@ -2659,7 +2646,7 @@ impl Parser {
                 key_tok.value.clone()
             };
             if seen.iter().any(|s| s == &canonical) {
-                return Err(DslError::parse(
+                return Err(DslError::semantic(
                     format!(
                         "{}: '{}'",
                         if trial_type == "MTS" { "DUPLICATE_MTS_KW_ARG" } else { "DUPLICATE_GONOGO_KW_ARG" },
@@ -2885,15 +2872,21 @@ impl Parser {
                     params.insert("correction".into(), TrialParam::Json(payload));
                 }
                 _ if key_is_lh || canonical == "LH" => {
+                    if self.at(TokenType::Minus) {
+                        return Err(DslError::semantic(
+                            "TRIAL_BASED_NONPOSITIVE_LH",
+                            SourceSpan::new(key_tok.line, key_tok.col),
+                        ));
+                    }
                     let (v, u) = self.parse_value()?;
                     if v <= 0.0 {
-                        return Err(DslError::parse(
+                        return Err(DslError::semantic(
                             "TRIAL_BASED_NONPOSITIVE_LH",
                             SourceSpan::new(key_tok.line, key_tok.col),
                         ));
                     }
                     let unit = u.ok_or_else(|| {
-                        DslError::parse(
+                        DslError::semantic(
                             "TRIAL_BASED_LH_MISSING_UNIT",
                             SourceSpan::new(key_tok.line, key_tok.col),
                         )
@@ -3040,7 +3033,7 @@ impl Parser {
             }
             self.advance();
             if seen.iter().any(|s| s == &key.value) {
-                return Err(DslError::parse(
+                return Err(DslError::semantic(
                     format!("DUPLICATE_ADJ_KW_ARG: '{}'", key.value),
                     SourceSpan::new(key.line, key.col),
                 ));
@@ -3060,13 +3053,13 @@ impl Parser {
             }
             let (v, u) = self.parse_value()?;
             if temporal && u.is_none() {
-                return Err(DslError::parse(
+                return Err(DslError::semantic(
                     format!("ADJ_TIME_UNIT_REQUIRED: '{}'", key.value),
                     SourceSpan::new(key.line, key.col),
                 ));
             }
             if !temporal && u.is_some() {
-                return Err(DslError::parse(
+                return Err(DslError::semantic(
                     format!("ADJ_UNEXPECTED_TIME_UNIT: '{}'", key.value),
                     SourceSpan::new(key.line, key.col),
                 ));
@@ -3173,7 +3166,7 @@ impl Parser {
         while !self.at(TokenType::RParen) {
             let key = self.expect(TokenType::Identifier, "Interlock kwarg name")?;
             if seen.iter().any(|s| s == &key.value) {
-                return Err(DslError::parse(
+                return Err(DslError::semantic(
                     format!("DUPLICATE_INTERLOCK_KW_ARG: '{}'", key.value),
                     SourceSpan::new(key.line, key.col),
                 ));
@@ -3217,6 +3210,12 @@ impl Parser {
                     r0 = Some(n);
                 }
                 "T" => {
+                    if self.at(TokenType::Minus) {
+                        return Err(DslError::semantic(
+                            "INTERLOCK_NONPOSITIVE_T: T must be positive",
+                            SourceSpan::new(key.line, key.col),
+                        ));
+                    }
                     let (v, u) = self.parse_value()?;
                     if u.is_none() {
                         return Err(DslError::semantic(
@@ -3315,7 +3314,7 @@ impl Parser {
             self.advance();
             let key = self.expect(TokenType::Identifier, "Pctl kwarg name")?;
             if seen.iter().any(|s| s == &key.value) {
-                return Err(DslError::parse(
+                return Err(DslError::semantic(
                     format!("DUPLICATE_PCTL_KW_ARG: '{}'", key.value),
                     SourceSpan::new(key.line, key.col),
                 ));
@@ -3332,8 +3331,8 @@ impl Parser {
                     }
                     let nt = self.expect(TokenType::Number, "window value")?;
                     let w: i64 = nt.value.parse().map_err(|_| {
-                        DslError::parse(
-                            format!("invalid window: {}", nt.value),
+                        DslError::semantic(
+                            format!("PCTL_INVALID_WINDOW: window must be an integer (got {})", nt.value),
                             SourceSpan::new(nt.line, nt.col),
                         )
                     })?;
@@ -3562,6 +3561,13 @@ impl Parser {
             ));
         }
         let num_tok = self.expect(TokenType::Number, "Lag positional n")?;
+        if self.at(TokenType::TimeUnit) {
+            let u = self.peek();
+            return Err(DslError::semantic(
+                format!("LAG_UNEXPECTED_TIME_UNIT: Lag n is dimensionless (saw '{}')", u.value),
+                SourceSpan::new(u.line, u.col),
+            ));
+        }
         if num_tok.value.contains('.') {
             return Err(DslError::semantic(
                 format!("LAG_INVALID_N_VALUE: n must be an integer (got {})", num_tok.value),

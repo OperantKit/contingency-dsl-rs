@@ -90,8 +90,7 @@ Exercised fixture categories:
   themselves are checked as they are read. `metric` takes the names of the
   specification and those contingency-dsl-py registers (`accuracy`,
   `avoidance_rate`, `iri`, `irt`, `latency`, `rate`, `reinforcers`,
-  `sessions`). contingency-dsl-py gives a `ParseError` for most of these
-  problems, and takes a `criterion(...)` without a comparison operator, a
+  `sessions`). contingency-dsl-py takes a `criterion(...)` without a comparison operator, a
   window unit or one of its arguments, which this crate rejects
 - **Composed** — autoshape, omission, two-process-theory,
   conditioned-suppression, pit (phase-wrapped respondent / compound

@@ -16,7 +16,7 @@
 //! 1. shape match — fixtures with `expected` or `pre_expansion` must parse
 //!    successfully and produce the matching JSON shape under subset
 //!    comparison (with both, `expected` is the tree after the rewrites);
-//! 2. error channel — fixtures with an `error` object (or `expected_error`)
+//! 2. error channel — fixtures with an `error` object
 //!    must produce a DslError whose `kind` and `code` match, or a diagnostic
 //!    with that code (for `annotations/errors.json`, one from the annotation
 //!    validators);
@@ -458,8 +458,7 @@ fn outcome_matches(input: &str, obj: &serde_json::Map<String, JsonV>) -> Option<
         return Some(match parse_top_level(input) {
             Err(e) => wanted.iter().any(|want| {
                 let text = |key: &str| want.get(key).and_then(|v| v.as_str());
-                let kind = text("type").or(text("category")).or(text("severity"));
-                kind == Some(e.kind_str()) && text("code").is_some() && text("code") == e.code()
+                text("type") == Some(e.kind_str()) && text("code").is_some() && text("code") == e.code()
             }),
             Ok(_) => false,
         });
@@ -653,7 +652,7 @@ fn read_case(rel: &str, case: &JsonV, row: &mut Stats) {
         // Fall through — a case may also have an `expected` shape.
     }
 
-    // Error channel: fixture has an `error` object or `expected_error`.
+    // Error channel: fixture has an `error` object.
     let error_info = normalize_error(obj);
     let expected_warnings = normalize_warnings(obj);
 
@@ -661,31 +660,8 @@ fn read_case(rel: &str, case: &JsonV, row: &mut Stats) {
         let parse_result = parse_top_level(input);
         let matched = match &parse_result {
             Err(e) => {
-                let kind_ok = etype.is_empty() || e.kind_str() == etype;
-                let code_ok = ecode
-                    .as_deref()
-                    .map(|want| {
-                        // Generic "PARSE_ERROR" / "SEMANTIC_ERROR" /
-                        // "LEX_ERROR" codes match any error of that
-                        // kind — the fixture is only asserting the
-                        // error channel fired, not a specific code.
-                        match want {
-                            // Generic kind buckets accept any
-                            // error whose kind matches OR any
-                            // semantic error (many "PARSE_ERROR"
-                            // fixtures predate the
-                            // parse/semantic split).
-                            "PARSE_ERROR" => matches!(
-                                e.kind_str(),
-                                "ParseError" | "SemanticError"
-                            ),
-                            "SEMANTIC_ERROR" => e.kind_str() == "SemanticError",
-                            "LEX_ERROR" => e.kind_str() == "LexError",
-                            _ => e.code().map_or(false, |c| c == want),
-                        }
-                    })
-                    .unwrap_or(true);
-                kind_ok && code_ok
+                e.kind_str() == etype
+                    && ecode.as_deref().map_or(true, |want| e.code() == Some(want))
             }
             Ok(top) => {
                 // Parse succeeded; some codes surface only at the
@@ -850,43 +826,12 @@ fn every_conformance_case_matches() {
     );
 }
 
+/// The type and the code of `"error": {"type": "...", "code": "..."}`. A case
+/// that does not name its type gets an empty one, which matches no error.
 fn normalize_error(obj: &serde_json::Map<String, JsonV>) -> Option<(String, Option<String>)> {
-    // Shorthand:
-    //   "error": "ParseError"             → kind shorthand
-    //   "error": "MISSING_SIDMAN_PARAM"   → code shorthand
-    //   "error": { "type": "...", "code": "..." }
-    if let Some(v) = obj.get("error") {
-        match v {
-            JsonV::String(s) => {
-                let is_kind = matches!(s.as_str(), "ParseError" | "LexError" | "SemanticError");
-                if is_kind {
-                    return Some((s.clone(), None));
-                } else {
-                    return Some((String::new(), Some(s.clone())));
-                }
-            }
-            JsonV::Object(m) => {
-                let etype = m
-                    .get("type")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let ecode = m.get("code").and_then(|x| x.as_str()).map(str::to_string);
-                // If `type` doesn't look like a kind name, it is itself a
-                // code shorthand (fixtures like `{"type": "PCTL_INVALID_RANK"}`).
-                let kind_ok = matches!(etype.as_str(), "" | "ParseError" | "LexError" | "SemanticError");
-                if !kind_ok {
-                    return Some((String::new(), Some(etype)));
-                }
-                return Some((etype, ecode));
-            }
-            _ => {}
-        }
-    }
-    if let Some(JsonV::String(code)) = obj.get("expected_error") {
-        return Some((String::new(), Some(code.clone())));
-    }
-    None
+    let error = obj.get("error")?;
+    let text = |key: &str| error.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    Some((text("type").unwrap_or_default(), text("code")))
 }
 
 fn normalize_warnings(obj: &serde_json::Map<String, JsonV>) -> Vec<String> {
