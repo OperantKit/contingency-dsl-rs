@@ -1,10 +1,10 @@
-//! The exit status of `contingency-dsl-rs check -`.
+//! The exit status of `contingency-dsl check -`.
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 fn run(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_contingency-dsl-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_contingency-dsl"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

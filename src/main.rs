@@ -1,4 +1,4 @@
-//! `contingency-dsl-rs check -` reads one input from standard input and
+//! `contingency-dsl check -` reads one input from standard input and
 //! judges its syntax. Exit status: 0 when the syntax is accepted (an input
 //! that is refused only with a `SemanticError` is accepted syntax), 1 on a
 //! `ParseError` or `LexError`, 2 when nothing was judged (usage, or input
@@ -12,7 +12,7 @@ use contingency_dsl::{parse_top_level, DslErrorKind};
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args != ["check", "-"] {
-        eprintln!("usage: contingency-dsl-rs check -");
+        eprintln!("usage: contingency-dsl check -");
         return ExitCode::from(2);
     }
     let mut source = String::new();

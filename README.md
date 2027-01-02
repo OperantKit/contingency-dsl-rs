@@ -4,7 +4,7 @@
 
 **The Rust implementation of contingency-dsl.**
 
-It maps a [contingency-dsl](https://github.com/OperantKit/contingency-dsl) expression to a syntax tree and serializes the tree as JSON under a shared schema. [contingency-rs](https://github.com/OperantKit/contingency-rs) and `operant-rs` receive expressions through this crate.
+It maps a [contingency-dsl](https://github.com/OperantKit/contingency-dsl) expression to a syntax tree and serializes the tree as JSON under a shared schema. [contingency-rs](https://github.com/OperantKit/contingency-rs) and `operantkit` receive expressions through this crate.
 
 ```text
 parse           : &str → Result<Program, DslError>

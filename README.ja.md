@@ -4,7 +4,7 @@
 
 **contingency-dsl の Rust 実装。**
 
-[contingency-dsl](https://github.com/OperantKit/contingency-dsl) の式を構文木に写し、共通のスキーマに従う JSON として直列化する。[contingency-rs](https://github.com/OperantKit/contingency-rs) と `operant-rs` は、この crate を通じて式を受け取る。
+[contingency-dsl](https://github.com/OperantKit/contingency-dsl) の式を構文木に写し、共通のスキーマに従う JSON として直列化する。[contingency-rs](https://github.com/OperantKit/contingency-rs) と `operantkit` は、この crate を通じて式を受け取る。
 
 ```text
 parse           : &str → Result<Program, DslError>

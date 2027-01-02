@@ -12,7 +12,7 @@ name = "contingency_dsl"
 path = "src/lib.rs"
 
 [[bin]]
-name = "contingency-dsl-rs"
+name = "contingency-dsl"
 path = "src/main.rs"
 
 [dev-dependencies]
