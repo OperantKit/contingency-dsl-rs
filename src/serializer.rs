@@ -807,7 +807,7 @@ fn respondent_to_json(r: &RespondentExpr) -> JsonValue {
         RespondentExpr::Extinction(Extinction { cs, trials, iti }) => {
             let mut m = BTreeMap::new();
             m.insert("type".into(), JsonValue::String("Extinction".into()));
-            m.insert("cs".into(), JsonValue::String(cs.clone()));
+            m.insert("cs".into(), cs_arg_to_json(cs));
             if let Some(t) = trials {
                 m.insert("trials".into(), JsonValue::Int(*t));
             }
@@ -819,7 +819,7 @@ fn respondent_to_json(r: &RespondentExpr) -> JsonValue {
         RespondentExpr::CsOnly(CsOnly { cs, cs_duration, trials }) => {
             let mut m = BTreeMap::new();
             m.insert("type".into(), JsonValue::String("CSOnly".into()));
-            m.insert("cs".into(), JsonValue::String(cs.clone()));
+            m.insert("cs".into(), cs_arg_to_json(cs));
             if cs_duration.value != 0.0 {
                 m.insert("cs_duration".into(), duration_to_json(cs_duration));
             }
@@ -868,16 +868,7 @@ fn respondent_to_json(r: &RespondentExpr) -> JsonValue {
             m.insert("min_separation".into(), duration_to_json(min_separation));
             JsonValue::Object(m.into())
         }
-        RespondentExpr::Compound(RespondentCompound { stimuli, mode }) => {
-            let mut m = BTreeMap::new();
-            m.insert("type".into(), JsonValue::String("Compound".into()));
-            m.insert(
-                "cs_list".into(),
-                JsonValue::Array(stimuli.iter().cloned().map(JsonValue::String).collect()),
-            );
-            m.insert("mode".into(), JsonValue::String(mode.clone()));
-            JsonValue::Object(m.into())
-        }
+        RespondentExpr::Compound(c) => respondent_compound_to_json(c),
         RespondentExpr::Serial(RespondentSerial { stimuli, isis }) => {
             let mut m = BTreeMap::new();
             m.insert("type".into(), JsonValue::String("Serial".into()));
@@ -941,18 +932,21 @@ fn respondent_extension_to_json(ext: &RespondentExtensionCall) -> JsonValue {
     JsonValue::Object(m.into())
 }
 
+fn respondent_compound_to_json(c: &RespondentCompound) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("type".into(), JsonValue::String("Compound".into()));
+    m.insert(
+        "cs_list".into(),
+        JsonValue::Array(c.stimuli.iter().cloned().map(JsonValue::String).collect()),
+    );
+    m.insert("mode".into(), JsonValue::String(c.mode.clone()));
+    JsonValue::Object(m.into())
+}
+
 fn cs_arg_to_json(cs: &CsArg) -> JsonValue {
     match &cs.kind {
         CsArgKind::Ref(s) => JsonValue::String(s.clone()),
-        CsArgKind::Compound(xs) => {
-            let mut m = BTreeMap::new();
-            m.insert("type".into(), JsonValue::String("Compound".into()));
-            m.insert(
-                "cs_list".into(),
-                JsonValue::Array(xs.iter().cloned().map(JsonValue::String).collect()),
-            );
-            JsonValue::Object(m.into())
-        }
+        CsArgKind::Compound(c) => respondent_compound_to_json(c),
         CsArgKind::Serial { stimuli, isis } => {
             let mut m = BTreeMap::new();
             m.insert("type".into(), JsonValue::String("Serial".into()));

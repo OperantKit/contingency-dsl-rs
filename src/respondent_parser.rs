@@ -11,10 +11,12 @@
 //! Extinction, CSOnly, USOnly, Contingency, TrulyRandom,
 //! ExplicitlyUnpaired, Compound, Serial, ITI, Differential.
 //!
-//! Compound-stimulus `cs=` arguments that accept an inline `Compound(...)`
-//! or `Serial(...)` call as the CS slot are supported; standalone
-//! Compound / Serial top-level primitives emit their respective node types
-//! without an enclosing Pair.
+//! The `cs` of the Pair.* modes, Extinction and CSOnly is a stimulus
+//! reference or a `Compound(...)`, read by the production that also reads a
+//! standalone Compound. The CS of TrulyRandom, ExplicitlyUnpaired and
+//! Differential, every US, and the elements of a Compound are stimulus
+//! references. Pair.{ForwardDelay, ForwardTrace, Simultaneous} also read a
+//! `Serial(...)` as the CS, which the grammar does not have.
 
 use crate::ast::{
     Contingency as CContingency, CsArg, CsArgKind, CsOnly, Duration, ExplicitlyUnpaired,
@@ -58,7 +60,7 @@ pub(crate) fn try_parse_respondent(
         "Contingency" => parse_contingency(p)?,
         "TrulyRandom" => parse_truly_random(p)?,
         "ExplicitlyUnpaired" => parse_explicitly_unpaired(p)?,
-        "Compound" => parse_compound_primitive(p)?,
+        "Compound" => ScheduleExpr::Respondent(Box::new(RespondentExpr::Compound(parse_compound(p)?))),
         "Serial" => parse_serial_primitive(p)?,
         "ITI" => parse_iti_primitive(p)?,
         "Differential" => parse_differential(p)?,
@@ -110,29 +112,21 @@ fn parse_stimulus_ref(p: &mut crate::parser::Parser) -> Result<String> {
     }
 }
 
-fn parse_cs_arg(p: &mut crate::parser::Parser) -> Result<CsArg> {
-    // Accept inline Compound([...]) or Serial([...], isi=...) as the CS
-    // argument for compound-stimulus pair procedures.
-    let head = p.peek().clone();
-    if head.ty == TokenType::Identifier
-        && head.value == "Compound"
+/// The CS of a primitive that presents one CS per trial: a stimulus
+/// reference or a `Compound(...)`.
+fn parse_cs_expr(p: &mut crate::parser::Parser) -> Result<CsArg> {
+    if p.at(TokenType::Identifier)
+        && p.peek().value == "Compound"
         && p.peek_at(1).map_or(false, |n| n.ty == TokenType::LParen)
     {
-        p.advance(); // Compound
-        p.expect(TokenType::LParen, "(")?;
-        p.expect(TokenType::LBracket, "[")?;
-        let mut stimuli = Vec::new();
-        if !p.at(TokenType::RBracket) {
-            stimuli.push(parse_stimulus_ref(p)?);
-            while p.at(TokenType::Comma) {
-                p.advance();
-                stimuli.push(parse_stimulus_ref(p)?);
-            }
-        }
-        p.expect(TokenType::RBracket, "]")?;
-        p.expect(TokenType::RParen, ")")?;
-        return Ok(CsArg { kind: CsArgKind::Compound(stimuli) });
+        return Ok(CsArg { kind: CsArgKind::Compound(parse_compound(p)?) });
     }
+    Ok(CsArg { kind: CsArgKind::Ref(parse_stimulus_ref(p)?) })
+}
+
+/// The first argument of Pair.*: [`parse_cs_expr`], or a `Serial(...)`.
+fn parse_cs_arg(p: &mut crate::parser::Parser) -> Result<CsArg> {
+    let head = p.peek().clone();
     if head.ty == TokenType::Identifier
         && head.value == "Serial"
         && p.peek_at(1).map_or(false, |n| n.ty == TokenType::LParen)
@@ -171,8 +165,7 @@ fn parse_cs_arg(p: &mut crate::parser::Parser) -> Result<CsArg> {
             kind: CsArgKind::Serial { stimuli, isis },
         });
     }
-    let name = parse_stimulus_ref(p)?;
-    Ok(CsArg { kind: CsArgKind::Ref(name) })
+    parse_cs_expr(p)
 }
 
 fn parse_pair(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
@@ -193,16 +186,13 @@ fn parse_pair(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
     }
     let first = parse_cs_arg(p)?;
     p.expect(TokenType::Comma, ",")?;
-    let second = if p.at(TokenType::Identifier)
+    if p.at(TokenType::Identifier)
         && (p.peek().value == "us" || p.peek().value == "cs")
         && p.peek_at(1).map_or(false, |n| n.ty == TokenType::Equals)
     {
         p.advance();
         p.expect(TokenType::Equals, "=")?;
-        parse_stimulus_ref(p)?
-    } else {
-        parse_stimulus_ref(p)?
-    };
+    }
     let (cs, us) = if swap {
         // `first` was us (as CsArg); extract its ref form.
         let us_name = match first.kind {
@@ -214,9 +204,9 @@ fn parse_pair(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
                 ))
             }
         };
-        (CsArg { kind: CsArgKind::Ref(second) }, us_name)
+        (parse_cs_expr(p)?, us_name)
     } else {
-        (first, second)
+        (first, parse_stimulus_ref(p)?)
     };
     let mut isi: Option<Duration> = None;
     let mut cs_duration: Option<Duration> = None;
@@ -308,25 +298,32 @@ fn parse_pair(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
     Ok(ScheduleExpr::Respondent(Box::new(expr)))
 }
 
+/// Consume `<kw_name>=` when the next argument is written with its name.
+fn skip_optional_kw(p: &mut crate::parser::Parser, kw_name: &str) -> Result<()> {
+    if p.at(TokenType::Identifier)
+        && p.peek().value == kw_name
+        && p.peek_at(1).map_or(false, |n| n.ty == TokenType::Equals)
+    {
+        p.advance();
+        p.expect(TokenType::Equals, "=")?;
+    }
+    Ok(())
+}
+
 fn parse_single_stim_arg(
     p: &mut crate::parser::Parser,
     kw_name: &str,
 ) -> Result<String> {
     // Accept either positional or `<kw_name>=<stim>`.
-    if p.at(TokenType::Identifier) && p.peek().value == kw_name {
-        let next_eq = p.peek_at(1).map_or(false, |n| n.ty == TokenType::Equals);
-        if next_eq {
-            p.advance();
-            p.expect(TokenType::Equals, "=")?;
-        }
-    }
+    skip_optional_kw(p, kw_name)?;
     parse_stimulus_ref(p)
 }
 
 fn parse_extinction(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
     p.advance();
     p.expect(TokenType::LParen, "( after Extinction")?;
-    let cs = parse_single_stim_arg(p, "cs")?;
+    skip_optional_kw(p, "cs")?;
+    let cs = parse_cs_expr(p)?;
     let mut trials: Option<i64> = None;
     let mut iti: Option<Duration> = None;
     while p.at(TokenType::Comma) {
@@ -361,7 +358,8 @@ fn parse_extinction(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
 fn parse_cs_only(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
     p.advance();
     p.expect(TokenType::LParen, "( after CSOnly")?;
-    let cs = parse_single_stim_arg(p, "cs")?;
+    skip_optional_kw(p, "cs")?;
+    let cs = parse_cs_expr(p)?;
     let mut cs_duration: Option<Duration> = None;
     let mut trials: Option<i64> = None;
     while p.at(TokenType::Comma) {
@@ -605,7 +603,8 @@ fn parse_explicitly_unpaired(p: &mut crate::parser::Parser) -> Result<ScheduleEx
     )))
 }
 
-fn parse_compound_primitive(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {
+/// `Compound([...])`, standalone or as a CS.
+fn parse_compound(p: &mut crate::parser::Parser) -> Result<RespondentCompound> {
     p.advance();
     p.expect(TokenType::LParen, "( after Compound")?;
     // cs_list either positional `[...]` or kwarg `cs_list=[...]`.
@@ -634,9 +633,7 @@ fn parse_compound_primitive(p: &mut crate::parser::Parser) -> Result<ScheduleExp
         }
     }
     p.expect(TokenType::RParen, ")")?;
-    Ok(ScheduleExpr::Respondent(Box::new(RespondentExpr::Compound(
-        RespondentCompound { stimuli, mode },
-    ))))
+    Ok(RespondentCompound { stimuli, mode })
 }
 
 fn parse_serial_primitive(p: &mut crate::parser::Parser) -> Result<ScheduleExpr> {

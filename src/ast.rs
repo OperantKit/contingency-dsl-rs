@@ -430,7 +430,7 @@ pub struct CsArg {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CsArgKind {
     Ref(String),
-    Compound(Vec<String>),
+    Compound(RespondentCompound),
     Serial { stimuli: Vec<String>, isis: Vec<Duration> },
 }
 
@@ -467,14 +467,14 @@ pub struct PairBackward {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extinction {
-    pub cs: String,
+    pub cs: CsArg,
     pub trials: Option<i64>,
     pub iti: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsOnly {
-    pub cs: String,
+    pub cs: CsArg,
     pub cs_duration: Duration,
     pub trials: Option<i64>,
 }
